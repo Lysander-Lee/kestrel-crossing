@@ -1,0 +1,3 @@
+# 并行子会话上限，不含主 Agent。
+[agents]
+max_concurrent_threads_per_session = 3

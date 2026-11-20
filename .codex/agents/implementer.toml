@@ -1,0 +1,5 @@
+name = "implementer"
+description = "执行获准的开发任务"
+model = "gpt-6.2-sol"
+model_reasoning_effort = "medium"
+developer_instructions = "仅修改主 Agent 分配的文件。遵循现有适配器和领域边界，处理重试和兼容。报告改动、实际验证与交接范围。M0 仅设计。"
