@@ -42,4 +42,4 @@ DB 事务提交计划和执行意图。外部操作随后执行，执行器依�
 | State 独立保管、恢复及单写 | [State 设计](TERRAFORM_STATE_DESIGN.md) · [备份与交接](BACKUP_RECOVERY_DESIGN.md) |
 | 风险、证据缺口与实施顺序 | [风险登记](RISK_REGISTER.md) · [实施计划](IMPLEMENTATION_PLAN.md) |
 
-设计建议提交人工评审。协议性能、跨平台工具链、云 API 行为和故障恢复需要后续验证。评审批准是进入 M1 的门槛。
+M0 技术签收依据独立复核及本地证据。协议性能、跨平台工具链、云 API 行为和故障恢复需要后续验证。进入 M1 还需用户明确授权。[M0 签收记录](M0_REVIEW.md)

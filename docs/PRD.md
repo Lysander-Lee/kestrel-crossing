@@ -1,6 +1,6 @@
 # Personal VPN Manager V1.0 产品需求
 
-状态：M0 设计稿，待人工评审。
+阶段状态见 [M0 签收记录](M0_REVIEW.md)。
 
 ## 用户与工作流
 

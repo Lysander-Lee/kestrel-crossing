@@ -9,6 +9,7 @@ erDiagram
   vpn_nodes o|--o| vpn_profiles : active_for
   clients ||--o{ client_assignments : holds
   vpn_nodes ||--o{ client_assignments : accepts
+  client_assignments ||--o{ client_verifications : records
   credentials o|--o{ client_assignments : binds
   credentials o|--o{ vpn_nodes : identifies
   credentials o|--o{ servers : ssh_auth
@@ -23,6 +24,7 @@ erDiagram
   vpn_nodes ||--o{ migrations : source
   vpn_nodes ||--o{ migrations : target
   vpn_profiles ||--o{ migrations : migrates
+  migrations o|--o{ client_verifications : checks
   migrations o|--o{ execution_plans : scopes
   vpn_nodes ||--o{ monitor_samples : produces
   deployment_jobs o|--o{ audit_logs : records
@@ -41,13 +43,14 @@ backups 是独立目录索引表，management_context 是持久化项目和代�
 | vpn_profiles | name、protocol、address_policy_json、endpoint_policy_json、config_revision、active_node_id? → vpn_nodes、status | U name，U 非空 active_node_id |
 | vpn_nodes | server_id → servers、profile_id → vpn_profiles、backend_version、interface_name、listen_port、identity_credential_id? → credentials、public_identity?、lifecycle、current_config_revision | U(server_id, interface_name)，U(server_id, listen_port) 在 WireGuard 受管范围约束，I(profile_id, lifecycle) |
 | clients | display_name、platform、status、created_at、retired_at? | I(status, display_name) |
-| client_assignments | client_id → clients、node_id → vpn_nodes、identity_credential_id? → credentials、public_identity、addresses_json、status、config_revision、verified_at? | 活跃 U(client_id, node_id)、U(node_id, public_identity)，节点地址网段冲突同一写事务验证 |
+| client_assignments | client_id → clients、node_id → vpn_nodes、identity_credential_id? → credentials、public_identity、addresses_json、status、config_revision、delivered_config_revision?、delivered_at? | 活跃 U(client_id, node_id)、U(node_id, public_identity)，节点地址网段冲突同一写事务验证 |
+| client_verifications | assignment_id → client_assignments、migration_id? → migrations、writer_epoch、config_revision、client_identity_fingerprint、node_identity_fingerprint、result、evidence_json、verified_at | I(assignment_id, config_revision, verified_at)，I(migration_id, result)。验证修订以此表为准，迟到回执按实际修订留档 |
 | credentials | kind、logical_key_id、version、storage_ref?、public_fingerprint?、custody、status、created_at、revoked_at? | U(logical_key_id, version)、U 非空 storage_ref，单 active 部分 U(logical_key_id) |
 | desired_states | node_id → vpn_nodes、schema_version、writer_epoch、revision、payload_json、digest、created_at | U(node_id, writer_epoch, revision)，按代际和修订读取最新 |
 | actual_states | node_id → vpn_nodes、schema_version、writer_epoch、sample_seq、observed_at、expires_at、payload_json、fingerprint | U(node_id, writer_epoch, sample_seq)，I(node_id, observed_at) |
 | reconciliation_runs | desired_id → desired_states、actual_id? → actual_states、started_at、finished_at?、outcome、diff_json、reason_code? | I(outcome, started_at) |
 | execution_plans | run_id → reconciliation_runs、migration_id? → migrations、writer_epoch、schema_version、digest、baseline_json、steps_json、risk、expires_at、created_at | U(digest)，I(migration_id, created_at) |
-| approvals | plan_id → execution_plans、gate、device_id、writer_epoch、actor、scope_digest、approved_at、expires_at、invalidated_at? | 每 plan 和 gate 至多一条未作废批准，绑定由同一事务内的唯一 job 和步骤回执表达 |
+| approvals | plan_id → execution_plans、gate、device_id、writer_epoch、actor、scope_digest、approved_at、expires_at、invalidated_at?、bound_job_id? → deployment_jobs | 每 plan 和 gate 至多一条未作废批准。绑定与 job 建立或高风险步骤意图写入同一事务，校验 job 和批准属于同一 plan |
 | deployment_jobs | plan_id → execution_plans、state、row_version、step_cursor?、process_instance?、cancel_requested_at?、error_code?、started_at?、updated_at、heartbeat_at? | U plan_id，I(state, updated_at) |
 | job_steps | job_id → deployment_jobs、step_key、idempotency_key、attempt_count、state、intent_json、receipt_json?、verified_at?、updated_at | U(job_id, step_key)，U idempotency_key，I(job_id, state) |
 | migrations | profile_id → vpn_profiles、source_node_id → vpn_nodes、target_node_id → vpn_nodes、state、row_version、rollback_refs_json、required_clients_json、cutover_at?、accepted_at?、retain_until?、created_at | CHECK 源目标不同，按 profile 部分 U 非终态，I(state, retain_until) |

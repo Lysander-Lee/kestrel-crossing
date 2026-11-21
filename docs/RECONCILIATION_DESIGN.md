@@ -6,7 +6,7 @@ flowchart TD
   observe --> ready{"相关证据完整且新鲜"}
   ready -->|"否"| blocked["记录阻塞原因"]
   ready -->|"是"| compare["生成差异与风险分级"]
-  compare --> drift{"存在差异"}
+  compare --> drift{"存在差异或工作流意图"}
   drift -->|"否"| noop["记录一致"]
   drift -->|"是"| plan["持久化不可变计划"]
   plan --> approved{"达到风险级别所需审批"}
@@ -18,7 +18,11 @@ Diff Engine 以 `path、desired、observed、confidence、action、risk、reason
 
 Execution Plan v1 包含 plan_id、plan_digest、writer_epoch、关联资源与锁域、desired_revision、基线观察指纹及新鲜度规则、生成时间与到期时间、风险等级、按依赖拓扑排序的 steps。每步有 step_key、目标资源、幂等键、前置条件、预期可观测结果、超时、重试类别、补偿策略。云计划另绑定 Terraform 配置、Provider 锁文件、保存计划摘要和 State lineage/serial。
 
+计划摘要计算采用版本化规范 JSON 和 SHA-256，包含 plan_id、代际、范围、风险、基线、步骤、生成时间与到期时间，排除摘要自身及后续执行记录。拓扑排序遇到同层步骤以 step_key 作稳定排序。固定计划 ID、时钟和输入时摘要必须一致。新采样只用于重核已保存的指纹和时限，不改写原计划或延长审批时限。
+
 迁移签收、旧机销毁及人工退役等指令由明确的工作流意图产生。即使配置差异为空，也建立同样的调和记录和计划，包含动作原因、当前期望版本及最小证据集合。适配器不直接从工作流命令取得副作用权限。
+
+复合操作在 `baseline_json` 中逐对象登记依赖。每项记录对象类型、稳定身份、期望修订或工作流版本、相关观测字段的指纹、证据引用及有效期。迁移至少包含源节点、目标节点、活动 Profile 指针、Endpoint 前像和必须验证的客户端名单及配置修订。审批前展示该作用域。执行前逐项读取当前版本并重新观测，非主对象变化同样使批准失效。与语义无关的时间戳不进入字段指纹，新观测须独立满足新鲜度要求。
 
 审批保存 approver、writer_device、epoch、plan_digest、gate、scope、approved_at 和 expires_at。执行时比较作用域、当前代际、期望修订、依赖字段的证据及过期时间。可重复采样而语义一致的证据可通过。变化使旧审批失效并生成新计划。每个审批只可原子绑定一个 job，恢复该 job 时仍验证时限及尚未实施的高风险前置条件。已完成的步骤按预期后态判断。
 
