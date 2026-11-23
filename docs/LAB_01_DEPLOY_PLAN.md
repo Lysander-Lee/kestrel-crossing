@@ -1,6 +1,6 @@
 # LAB-01 首轮单客户端部署计划
 
-状态为**审批草案**。实机执行由当前观察生成不可变计划后，操作员核对摘要并记录批准。
+状态为**首轮纯隧道与第二轮受控 IPv4 出口实机验收通过**（2026-11-23）。实机变更均经只读观测、不可变计划摘要、人工批准与后态核验闭环执行。
 
 ## 范围与执行顺序
 
@@ -39,3 +39,19 @@ python -m pvm.lab01 --workspace <path> status
 
 - Windows 逐文件计算 SHA-256，核对 WSL 中的测试副本。用独立网络、只读源码和临时目录运行 Ansible 语法检查及 LAB-01 专项 pytest，26 项通过。覆盖审批过期、观测漂移、匿名描述符密钥交付、Ansible 回执、回退残留和未知结果阻断。
 - 上一轮静态复核的五项问题已重新核对。结论适用于可信操作员和本地 runner。VPC 变更、真实 SSH 与 DPAPI 联动、软件包和 systemd 的实机行为、客户端握手与往返流量等待后续批准和取证。
+## 实机验收记录（2026-11-23）
+
+### 首轮纯隧道与重启自恢复（T01 / T15）
+- **实机部署与修复**：首次 `apply`（`d0ab8cee...`）安装 `wireguard-tools 1.0.20210914-1ubuntu4` 后，因 Ubuntu 24.04 下 `ip -j link show type wireguard` 返回空对象 `[{},{}]` 触发 `KeyError`，安全暂停机制正常生效（记录 `pending` 且未写入脏配置）。修复 `lab01_live.py` 为 `link.get("ifname")` 并人工对账标记 `reconciled` 后，依次跑通 `install`（`757cf3d7...`）、`uninstall`（`ae31045b...`）、直连修订 `lab01-win-tunnel-v2` 重装（`7f157cf4...`）与同修订幂等复跑（`2e2e32e2...`，`ActiveEnterTimestamp` 不变，0 服务重启）。
+- **VPC 与实连**：为 `vpn-lab-01` 绑定标签 `pvm-lab01-wg` 并创建 `pvm-lab01-wg-windows`（仅放行测试端公网 `/32` → `udp:51820`），保留 `default-allow-ssh`。Windows 客户端实连握手成功，`ping 10.203.218.1` 4/4 全通（平均 279ms，0 丢包），隧道内 TCP 22 被 `nftables` 静默丢弃。
+- **T15 重启自恢复**：来宾机软重启（`uptime -s` 更新为 `2026-11-23 09:55:04 UTC`）后，`wg-quick@wg0`、`pvm-lab01-firewall.service` 与 `table inet pvm_lab01` 自动拉起，Windows 客户端无需手动操作在 3 秒内自动重连，`ping 10.203.218.1` 4/4 全通（平均 278ms）。
+
+### 第二轮受控 IPv4 公网出口与 Clash Meta 接入
+- **部署与隔离**：支持可选 `ipv4_egress=true`（保持 GCE `canIpForward=false`）。经 `uninstall`（`cdcff0eb...`）与 `install`（`151480a2...`）切至修订 `lab01-win-egress-v1`，写入 `/etc/sysctl.d/99-pvm-lab01.conf` 开启 `net.ipv4.ip_forward=1`，并在 `inet pvm_lab01` 增设 `forward`（仅放行公网 IPv4、丢弃私有/VPC/Cloud Metadata `169.254.0.0/16` 与 IPv6）及 `postrouting`（`ens4` masquerade）。同修订幂等复跑（`d92cb660...`）0 重启。
+- **零影响定点验收**：Windows 端通过 `/32` 定点路由直连 `https://1.1.1.1/cdn-cgi/trace` 返回 `ip=198.51.100.14`（`colo=SEA` / `loc=US`），UDP DNS（`1.1.1.1:53`）与 ICMP 3/3 全通；Cloud Metadata（`169.254.169.254:80`）与 VPC 网关（`10.138.0.1`）均被丢弃。
+- **独立 Clash Meta 导出与实测**：新增 `python -m pvm.lab01 --workspace <path> export-clash` 导出独立分类配置（私钥仅由本机 DPAPI 读取写入私有目录），导入 Clash Verge Rev 实测外网访问正常，节点稳定转发 10.45 MiB 接收 / 22.18 MiB 发送。
+- **资源基线与离线门禁**：`e2-micro` 运行平稳（负载 `0.00 / 0.10 / 0.13`，可用内存 550 MiB / 953 MiB，磁盘 15%，0 失败 systemd 单元，0 OOM）；WSL 隔离测试 `tests/test_lab01_deployer.py`、`tests/test_lab01_playbook.py` 及标准库用例共 64 passed, 1 skipped（含空对象、第二轮出口规则与 Clash 导出回归）。
+
+### 后续运维待办
+- WSL 临时 SSH 密钥授权将于 **2026-11-24 10:41:59（北京时间）** 到期，届时按需清理实例元数据公钥或切至 **OS Login + IAP**。
+- 如长期使用 `vpn-lab-01`，建议评估预留 GCP 静态外部 IP，并按需放宽外层 `51820/UDP` 来源策略以兼容家庭宽带换 IP 或后续移动端（iPhone）多 Peer 接入。

@@ -16,7 +16,7 @@ py -3.12 -B -m pvm.desktop
 & .\.venv\Scripts\python.exe -B -m pvm.desktop --workspace $workspace
 ```
 
-界面只展示已有数据，写入资格是当前账本状态的提示。打开工作区时 SQLite 可能创建读取 WAL 所需的辅助文件。原型只读取本地记录，节点状态来自模拟数据。VPN 连接继续使用你自己的连接软件。
+界面只展示已有数据，写入资格是当前账本状态的提示。打开 M1 模拟工作区时 SQLite 可能创建读取 WAL 所需的辅助文件；打开 LAB-01 私有工作区时以只读方式展示公开观测与审批账本，不访问任何私钥。如需将 LAB-01 节点作为独立分类导入 Clash Meta（Mihomo），可在私有工作区运行 `py -3.12 -B -m pvm.lab01 --workspace <path> export-clash`。VPN 连接继续使用你自己的连接软件。
 
 ## Windows 快速体验
 
