@@ -1,0 +1,132 @@
+from collections.abc import Iterator
+from pathlib import Path, PureWindowsPath
+
+import pytest
+
+from pvm.adapters.offline import FakeBackend
+from pvm.adapters.storage import Workspace
+from pvm.application import Manager
+
+tk = pytest.importorskip("tkinter")
+
+from pvm.desktop import Desktop
+from pvm.desktop_data import DesktopWorkspaceError, load_workspace
+
+
+@pytest.fixture(scope="module")
+def tk_root() -> Iterator[tk.Tk]:
+    try:
+        root = tk.Tk()
+    except tk.TclError as error:
+        if "no display name" in str(error):
+            pytest.skip("Tk requires a display to exercise the desktop")
+        raise
+
+    root.withdraw()
+    try:
+        yield root
+    finally:
+        root.destroy()
+
+
+@pytest.fixture
+def desktop_root(tk_root: tk.Tk) -> Iterator[tk.Tk]:
+    yield tk_root
+    for child in tk_root.winfo_children():
+        child.destroy()
+
+
+def test_demo_renders_nodes_and_plan_details(desktop_root: tk.Tk) -> None:
+    desktop = Desktop(desktop_root)
+    desktop.show("workspace")
+    assert desktop.tables["jobs"].get_children()
+    desktop.show("nodes")
+    assert desktop.tables["nodes"].get_children()
+    desktop.show("plans")
+    plans = desktop.tables["plans"]
+    first, second = plans.get_children()
+    assert plans.selection() == (first,)
+    assert "demo-laptop" in desktop.plan_detail.get("1.0", "end-1c")
+
+    plans.selection_set(second)
+    desktop_root.update()
+    detail = desktop.plan_detail.get("1.0", "end-1c")
+    assert "已验证执行后的状态" in detail
+    assert str(desktop.plan_detail.cget("state")) == "disabled"
+
+
+def test_unc_workspace_is_rejected_before_resolution(desktop_root: tk.Tk, monkeypatch) -> None:
+    if not isinstance(Path.cwd(), PureWindowsPath):
+        pytest.skip("Windows UNC paths")
+    candidate = Path(r"\\example.invalid\share\workspace")
+    resolve = type(candidate).resolve
+
+    def refuse_network_resolution(path, *args, **kwargs):
+        if path == candidate:
+            pytest.fail("The UNC path must be rejected before resolution")
+        return resolve(path, *args, **kwargs)
+
+    desktop = Desktop(desktop_root)
+    with monkeypatch.context() as patch:
+        patch.setattr(type(candidate), "resolve", refuse_network_resolution)
+        with pytest.raises(DesktopWorkspaceError, match="本地"):
+            load_workspace(candidate, device="viewer-fixture")
+        assert desktop.open_workspace(candidate) is False
+    assert desktop.path is None
+
+
+def test_missing_workspace_is_not_created_and_can_be_opened_after_initialization(
+    desktop_root: tk.Tk, tmp_path: Path,
+) -> None:
+    path = tmp_path / "uninitialized"
+    desktop = Desktop(desktop_root, device="viewer-fixture")
+
+    assert desktop.open_workspace(path) is False
+    assert not path.exists()
+
+    workspace = Workspace(path)
+    workspace.initialize()
+    manager = Manager(
+        workspace, FakeBackend(path, fault="reply_lost"),
+        device="writer-fixture", clock=lambda: 1000,
+    )
+    manager.initialize()
+    manager.set_desired("node-fixture", {
+        "enabled": True,
+        "peers": ["peer-fixture"],
+        "endpoint": "node.example.test:51820",
+        "identity": "public-fixture",
+    }, previous=0)
+    plan = manager.plan("node-fixture")
+    assert plan is not None
+    assert manager.execute(plan["id"])["state"] == "paused"
+
+    sidecars = {f"{workspace.database.name}-wal", f"{workspace.database.name}-shm"}
+
+    def workspace_files() -> dict[str, bytes]:
+        return {file.name: file.read_bytes() for file in path.iterdir() if file.name not in sidecars}
+
+    before = workspace_files()
+    with workspace.writer():
+        assert desktop.open_workspace(path) is True
+        desktop.refresh()
+        desktop_root.update()
+
+    assert desktop.data["access"] == "blocked"
+    jobs = desktop.tables["jobs"]
+    job_row, = jobs.get_children()
+    assert jobs.set(job_row, "state") == "已暂停"
+    assert jobs.set(job_row, "reason") == "执行结果未知"
+    desktop.show("nodes")
+    nodes = desktop.tables["nodes"]
+    node_row, = nodes.get_children()
+    assert nodes.set(node_row, "endpoint") == "node.example.test:51820"
+    desktop.show("plans")
+    plans = desktop.tables["plans"]
+    plan_row, = plans.get_children()
+    assert plans.set(plan_row, "id") == plan["id"]
+    detail = desktop.plan_detail.get("1.0", "end-1c")
+    assert plan["digest"] in detail
+    assert "node.example.test:51820" in detail
+
+    assert workspace_files() == before

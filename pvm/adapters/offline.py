@@ -96,6 +96,15 @@ class _Fixture:
     def _identity(self, resource: str, data: dict):
         return data.get("identity", resource)
 
+    def read_resources(self) -> dict[str, dict]:
+        """Read one atomically published fixture file without creating a lock."""
+        if self.path.is_symlink():
+            raise ValueError("fixture must be stored locally in the workspace")
+        resources = self._read()["resources"]
+        if any(not isinstance(data, dict) for data in resources.values()):
+            raise ValueError("fixture contains an invalid resource")
+        return resources
+
     def observe(self, resource: str, *, now: int) -> dict:
         observation = {
             "resource": resource,

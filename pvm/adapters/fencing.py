@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from ..domain import validate_resource
-from .storage import Workspace
+from .storage import ReadOnlyRepository, Workspace
 
 _BINDING_KEY = "external_write_fence"
 _BINDING_LIMIT = 16_384
@@ -92,6 +93,43 @@ class FencedWorkspace:
         if not enroll or (assigned is not None and not has_previous_epoch):
             raise WriteFenceError("handoff ledger is bound to a different active workspace")
         return expected
+
+    def inspect_write_access(self, repo: ReadOnlyRepository, authority: dict | None) -> str:
+        """Report observed write eligibility without taking either writer lock."""
+        if authority is None or authority.get("device") != self._device:
+            return "blocked"
+        if type(authority.get("epoch")) is not int or authority["epoch"] < 1:
+            return "blocked"
+        try:
+            if self.binding_file.is_symlink():
+                return "unknown"
+            binding = self._read_binding()
+        except (WriteFenceError, RecursionError):
+            return "blocked"
+        except OSError:
+            return "unknown"
+        marker = repo.get("workspace", _BINDING_KEY)
+        if binding is None:
+            return "unbound" if marker is None else "blocked"
+        if marker != binding:
+            return "blocked"
+        try:
+            ledger_path = Path(binding["ledger"])
+            if ledger_path.drive.startswith("\\\\") or ledger_path.is_symlink():
+                return "unknown"
+            ledger_path = ledger_path.resolve()
+            if (
+                ledger_path.drive.startswith("\\\\")
+                or (ledger_path / self._workspace.database.name).is_symlink()
+            ):
+                return "unknown"
+            ledger = self._ledger(ledger_path)
+            self._check(ledger, binding, authority)
+        except WriteFenceError:
+            return "blocked"
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            return "unknown"
+        return "eligible"
 
     @contextmanager
     def writer(self):

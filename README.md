@@ -2,6 +2,22 @@
 
 M1 离线模拟器。命令只操作本地 SQLite 和合成适配器文件。请使用测试数据以及 `.invalid` 域名。项目设计和后续任务见 [M1 实施计划](docs/IMPLEMENTATION_PLAN.md)，实测和待验证范围见 [M1 离线开发验收](docs/M1_VALIDATION.md)。
 
+## Windows 管理端原型
+
+在项目根目录运行以下命令，窗口会直接显示合成数据。演示模式只需要带 Tcl/Tk 的 Python 3.12。
+
+```powershell
+py -3.12 -B -m pvm.desktop
+```
+
+左侧可切换工作区、节点和计划。选择一条计划可查看修改前后的字段以及执行结果。「打开工作区」可查看现有离线工作区，使用下方快速体验中的虚拟环境和依赖。也可在启动时指定目录。
+
+```powershell
+& .\.venv\Scripts\python.exe -B -m pvm.desktop --workspace $workspace
+```
+
+界面只展示已有数据，写入资格是当前账本状态的提示。打开工作区时 SQLite 可能创建读取 WAL 所需的辅助文件。原型只读取本地记录，节点状态来自模拟数据。VPN 连接继续使用你自己的连接软件。
+
 ## Windows 快速体验
 
 在项目根目录运行。验证基线为 Python 3.12.10。首次安装依赖可使用 PyPI 已发布的 wheel，也可从本地 wheel 目录安装。
