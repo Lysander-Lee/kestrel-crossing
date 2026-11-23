@@ -1,0 +1,42 @@
+---
+- name: Rehearse the LAB-01 tunnel lifecycle
+  hosts: all
+  connection: local
+  gather_facts: false
+  become: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    lab01_scope: offline
+    lab01_action: verify
+    lab01_fixture_dir: ""
+    lab01_revision: lab01-v1
+    lab01_server_address: 192.0.2.1/24
+    lab01_peer_address: 192.0.2.2/32
+    lab01_peer_public_key: AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=
+    lab01_fixture_failure: ""
+  pre_tasks:
+    - name: Require a single loopback fixture with local transport
+      ansible.builtin.assert:
+        that: &offline_boundary
+          - lab01_scope == 'offline'
+          - ansible_play_hosts_all == ['localhost']
+          - inventory_hostname == 'localhost'
+          - (ansible_host | default('localhost')) in ['localhost', '127.0.0.1', '::1']
+          - (ansible_connection | default('local')) == 'local'
+          - not (ansible_become | default(false) | bool)
+          - lab01_action in ['install', 'verify', 'uninstall']
+          - lab01_fixture_dir is match('^/(var/)?tmp/pvm-lab01-[A-Za-z0-9_-]+$')
+        fail_msg: LAB-01 rehearsal requires localhost and a private temporary fixture.
+  tasks:
+    - name: Reconcile the simulated WireGuard tunnel
+      when: *offline_boundary
+      lab01_fixture:
+        directory: "{{ lab01_fixture_dir }}"
+        action: "{{ lab01_action }}"
+        revision: "{{ lab01_revision }}"
+        server_address: "{{ lab01_server_address }}"
+        peer_address: "{{ lab01_peer_address }}"
+        peer_public_key: "{{ lab01_peer_public_key }}"
+        wireguard_config: "{{ lookup('ansible.builtin.template', 'templates/wg0.conf.j2') }}"
+        firewall_rules: "{{ lookup('ansible.builtin.template', 'templates/pvm-lab01.nft.j2') }}"
+        fault: "{{ lab01_fixture_failure }}"

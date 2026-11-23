@@ -1,0 +1,53 @@
+---
+- name: Manage the approved LAB-01 tunnel on its dedicated node
+  hosts: all
+  gather_facts: false
+  become: true
+  vars:
+    lab01_action: ""
+    lab01_instance_id: ""
+    lab01_plan_digest: ""
+    lab01_baseline: {}
+  pre_tasks:
+    - name: Authorize LAB-01 inventory and action
+      ansible.builtin.assert:
+        that: &lab01_deployment_boundary
+          - ansible_play_hosts_all == ['vpn-lab-01']
+          - inventory_hostname == 'vpn-lab-01'
+          - (ansible_connection | default('')) == 'ssh'
+          - (ansible_host | default('')) is match('^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$')
+          - lab01_action in ['observe', 'install', 'uninstall']
+          - lab01_instance_id is string and lab01_instance_id is match('^[1-9][0-9]{0,19}$')
+          - lab01_action == 'observe' or (lab01_plan_digest is string and lab01_plan_digest is match('^[0-9a-f]{64}$'))
+          - lab01_action == 'observe' or (lab01_baseline is mapping and lab01_baseline | length > 0)
+          - lab01_action == 'observe' or not ansible_check_mode
+          - lab01_action == 'observe' or lookup('ansible.builtin.env', 'PVM_LAB01_BROKER') == '1'
+          - lab01_action != 'install' or (lab01_private_key_fd | default('') is match('^/proc/[1-9][0-9]*/fd/[0-9]+$'))
+        fail_msg: LAB-01 requires its single approved SSH inventory and a current plan for mutations.
+      become: false
+  tasks:
+    - name: Read or reconcile LAB-01
+      when: *lab01_deployment_boundary
+      no_log: "{{ lab01_action == 'install' }}"
+      lab01_live:
+        action: "{{ lab01_action }}"
+        instance_id: "{{ lab01_instance_id }}"
+        plan_digest: "{{ lab01_plan_digest }}"
+        baseline: "{{ lab01_baseline }}"
+        revision: "{{ lab01_revision | default('') }}"
+        server_address: "{{ lab01_server_address | default('') }}"
+        peer_address: "{{ lab01_peer_address | default('') }}"
+        source_cidr: "{{ lab01_source_cidr | default('') }}"
+        peer_public_key: "{{ lab01_peer_public_key | default('') }}"
+        server_public_key: "{{ lab01_server_public_key | default('') }}"
+        private_key: "{{ lookup('pvm_lab01_secret', lab01_private_key_fd) if lab01_action == 'install' else '' }}"
+      register: lab01_native_result
+
+    - name: Record the public LAB-01 result
+      when:
+        - lab01_native_result is defined
+        - lab01_native_result.lab01_result is defined
+      ansible.builtin.set_stats:
+        data:
+          lab01_result: "{{ lab01_native_result.lab01_result }}"
+      become: false

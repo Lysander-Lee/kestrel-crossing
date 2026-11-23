@@ -1,0 +1,14 @@
+add table inet pvm_lab01
+delete table inet pvm_lab01
+table inet pvm_lab01 {
+    chain input {
+        type filter hook input priority -5; policy accept;
+        iifname "wg0" ip saddr {{ lab01_peer_address }} ip daddr {{ lab01_server_address.split('/')[0] }} icmp type echo-request accept
+        iifname "wg0" drop
+    }
+    chain forward {
+        type filter hook forward priority -5; policy accept;
+        iifname "wg0" drop
+        oifname "wg0" drop
+    }
+}
