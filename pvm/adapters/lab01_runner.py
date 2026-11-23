@@ -257,6 +257,7 @@ class Lab01Runner:
         variables = {
             "lab01_action": plan["action"], "lab01_instance_id": spec["instance_id"],
             "lab01_plan_digest": plan["digest"], "lab01_baseline": plan["observation"]["guest"],
+            "lab01_ipv4_egress": bool(spec.get("ipv4_egress", False)),
             **{f"lab01_{key}": spec[key] for key in (
                 "revision", "server_address", "peer_address", "peer_public_key", "server_public_key", "source_cidr",
             )},

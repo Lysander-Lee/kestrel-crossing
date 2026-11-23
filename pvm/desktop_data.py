@@ -95,7 +95,7 @@ def _lab01_changes(plan: dict) -> list[dict]:
         {"field": "server_address", "before": owner_cfg.get("server_address"), "after": spec.get("server_address")},
         {"field": "peer_address", "before": owner_cfg.get("peer_address"), "after": spec.get("peer_address")},
         {"field": "wg0_exists", "before": bool(guest.get("wg0_exists")), "after": True},
-        {"field": "ipv4_forwarding", "before": guest.get("ipv4_forwarding"), "after": "0"},
+        {"field": "ipv4_forwarding", "before": guest.get("ipv4_forwarding"), "after": "1" if spec.get("ipv4_egress") else "0"},
     ]
 
 
@@ -232,7 +232,9 @@ def _load_lab01_workspace(path: Path, *, device: str) -> dict:
     else:
         access = "unbound"
 
-    if guest.get("ipv4_forwarding") == "0":
+    if guest.get("ipv4_forwarding") == "1":
+        warnings.append("当前为 LAB-01 第二轮受控 IPv4 出口模式（已开启 SNAT 转发，继续隔离 VPC/Metadata 与管理端口）。")
+    elif guest.get("ipv4_forwarding") == "0":
         warnings.append("当前为 LAB-01 首轮纯隧道模式（IPv4 转发保持关闭，仅读取本地公开观测与账本）。")
 
     applied_count = sum(1 for status in attempts.values() if status == "applied")

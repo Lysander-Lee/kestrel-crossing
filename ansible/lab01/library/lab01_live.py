@@ -24,6 +24,7 @@ NFT = "/usr/sbin/nft"
 IP = "/usr/sbin/ip"
 SYSTEMCTL = "/usr/bin/systemctl"
 APT = "/usr/bin/apt-get"
+SYSCTL = "/usr/sbin/sysctl"
 WG_SERVICE = "wg-quick@wg0.service"
 FIREWALL_SERVICE = "pvm-lab01-firewall.service"
 FIREWALL_TABLE = "pvm_lab01"
@@ -35,7 +36,10 @@ WG_DROP_IN = Path("/etc/systemd/system") / f"{WG_SERVICE}.d/20-pvm-lab01.conf"
 DATA = Path("/var/lib/pvm-lab01")
 OWNER = DATA / "owned.json"
 PENDING = DATA / "pending.json"
+SYSCTL_CONF = Path("/etc/sysctl.d/99-pvm-lab01.conf")
+SYSCTL_CONTENT = b"net.ipv4.ip_forward = 1\n"
 FILES = (RULESET, FIREWALL_UNIT, WG_DROP_IN, WIREGUARD)
+ALL_FILES = (*FILES, SYSCTL_CONF)
 FORWARDING = Path("/proc/sys/net/ipv4/ip_forward")
 SCHEMA = 1
 
@@ -230,6 +234,27 @@ def render_config(desired, private_key):
 
 def render_rules(desired):
     server = ipaddress.IPv4Interface(desired["server_address"]).ip
+    if desired.get("ipv4_egress"):
+        forward_block = f"""    chain forward {{
+        type filter hook forward priority -5; policy accept;
+        iifname "wg0" meta nfproto != ipv4 drop
+        oifname "wg0" meta nfproto != ipv4 drop
+        iifname "wg0" ip daddr {{ 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }} drop
+        iifname "wg0" oifname "ens4" ip saddr {desired['peer_address']} accept
+        iifname "ens4" oifname "wg0" ip daddr {desired['peer_address']} ct state established,related accept
+        iifname "wg0" drop
+        oifname "wg0" drop
+    }}
+    chain postrouting {{
+        type nat hook postrouting priority 100; policy accept;
+        oifname "ens4" ip saddr {desired['peer_address']} masquerade
+    }}"""
+    else:
+        forward_block = """    chain forward {
+        type filter hook forward priority -5; policy accept;
+        iifname "wg0" drop
+        oifname "wg0" drop
+    }"""
     return f"""create table inet {FIREWALL_TABLE}
 table inet {FIREWALL_TABLE} {{
     chain input {{
@@ -239,11 +264,7 @@ table inet {FIREWALL_TABLE} {{
         iifname "wg0" ip saddr {desired['peer_address']} ip daddr {server} icmp type echo-request accept
         iifname "wg0" drop
     }}
-    chain forward {{
-        type filter hook forward priority -5; policy accept;
-        iifname "wg0" drop
-        oifname "wg0" drop
-    }}
+{forward_block}
 }}
 """.encode()
 
@@ -286,10 +307,16 @@ def desired_config(params):
     key_bytes(params["server_public_key"])
     if params["peer_public_key"] == params["server_public_key"]:
         raise Blocked("The server and peer must have different public keys.")
-    return {
+    ipv4_egress = params.get("ipv4_egress", False)
+    if type(ipv4_egress) is not bool:
+        raise Blocked("LAB-01 ipv4_egress must be a boolean.")
+    result = {
         key: params[key]
         for key in ("revision", "server_address", "peer_address", "source_cidr", "server_public_key", "peer_public_key")
     }
+    if ipv4_egress:
+        result["ipv4_egress"] = True
+    return result
 
 
 def observed_owner(expected_id):
@@ -321,6 +348,11 @@ def validate_owned_files(owner):
         and read_owned(RULESET, 0o600) == render_rules(desired)
         and read_owned(FIREWALL_UNIT, 0o644) == UNIT_CONTENT.encode()
         and read_owned(WG_DROP_IN, 0o644) == DROP_IN_CONTENT.encode()
+        and (
+            read_owned(SYSCTL_CONF, 0o644) == SYSCTL_CONTENT
+            if desired.get("ipv4_egress")
+            else not os.path.lexists(SYSCTL_CONF)
+        )
     )
 
 
@@ -348,11 +380,12 @@ def observe(instance_id):
         for item in json.loads(run(IP, "-j", "-4", "route", "show", "table", "all"))
     }
     links = json.loads(run(IP, "-j", "link", "show"))
-    files = [str(path) for path in FILES if os.path.lexists(path)]
+    files = [str(path) for path in ALL_FILES if os.path.lexists(path)]
     pending = os.path.lexists(PENDING)
     owner = observed_owner(instance_id)
+    expected_files = len(ALL_FILES) if (owner is not None and owner["config"].get("ipv4_egress")) else len(FILES)
     valid_owner = (
-        owner is not None and not pending and len(files) == len(FILES)
+        owner is not None and not pending and len(files) == expected_files
         and validate_owned_files(owner)
     )
     units = {name: unit_state(name) for name in (WG_SERVICE, FIREWALL_SERVICE)}
@@ -412,7 +445,7 @@ def ensure_environment(observation):
         or observation["architecture"] != "x86_64"
         or not observation["kernel"].endswith("-gcp")
         or not observation["wireguard_module"]
-        or observation["ipv4_forwarding"] != "0"
+        or observation["ipv4_forwarding"] != ("1" if (observation["owner"] and observation["owner"]["config"].get("ipv4_egress")) else "0")
     ):
         raise Blocked("The host is outside the LAB-01 Ubuntu/GCP tunnel baseline.")
     if observation["pending"]:
@@ -487,6 +520,7 @@ def runtime_is_current(observation, desired):
         and firewall_unit["FragmentPath"] == str(FIREWALL_UNIT)
         and not firewall_unit["DropInPaths"]
         and observation["dedicated_table"] is not None
+        and observation["ipv4_forwarding"] == ("1" if desired.get("ipv4_egress") else "0")
     )
 
 
@@ -540,6 +574,8 @@ def withdraw_install(written, started, instance_id, baseline):
         stop_services()
     for path in reversed(written):
         erase(path)
+    if SYSCTL_CONF in written:
+        run(SYSCTL, "-w", "net.ipv4.ip_forward=0")
     if written:
         run(SYSTEMCTL, "daemon-reload")
     after = observe(instance_id)
@@ -591,17 +627,23 @@ def apply_install(params, observation):
         verify_key(desired, params["private_key"])
         require_directory(WIREGUARD.parent, 0o700)
         require_directory(WG_DROP_IN.parent, 0o755)
-        for path, content, mode in (
+        targets = [
             (RULESET, render_rules(desired), 0o600),
             (FIREWALL_UNIT, UNIT_CONTENT.encode(), 0o644),
             (WG_DROP_IN, DROP_IN_CONTENT.encode(), 0o644),
             (WIREGUARD, render_config(desired, params["private_key"]), 0o600),
-        ):
+        ]
+        if desired.get("ipv4_egress"):
+            require_directory(SYSCTL_CONF.parent, 0o755)
+            targets.append((SYSCTL_CONF, SYSCTL_CONTENT, 0o644))
+        for path, content, mode in targets:
             if os.path.lexists(path):
                 raise Blocked("A dedicated path appeared after observation. Preserve the operation for review.")
             save(path, content, mode)
             written.append(path)
         run(NFT, "--check", "-f", str(RULESET))
+        if desired.get("ipv4_egress"):
+            run(SYSCTL, "-w", "net.ipv4.ip_forward=1")
         run(SYSTEMCTL, "daemon-reload")
         started = True
         run(SYSTEMCTL, "enable", "--now", WG_SERVICE, timeout=40)
@@ -634,8 +676,10 @@ def apply_uninstall(params, observation):
     ensure_owned(observation)
     write_pending(params, observation)
     stop_services()
-    for path in reversed(FILES):
+    for path in reversed(ALL_FILES):
         erase(path)
+    if FORWARDING.read_text().strip() != "0":
+        run(SYSCTL, "-w", "net.ipv4.ip_forward=0")
     run(SYSTEMCTL, "daemon-reload")
     erase(OWNER)
     # Keep the intent if the runtime remains divergent from the expected empty state.
@@ -657,6 +701,7 @@ def main():
             "source_cidr": {"type": "str", "default": ""},
             "peer_public_key": {"type": "str", "default": ""},
             "server_public_key": {"type": "str", "default": ""},
+            "ipv4_egress": {"type": "bool", "default": False},
             "private_key": {"type": "str", "default": "", "no_log": True},
         },
         supports_check_mode=True,

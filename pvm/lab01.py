@@ -65,7 +65,13 @@ def _key(value, *, ssh=False):
 
 
 def validate_spec(spec):
-    _require(isinstance(spec, dict) and spec.keys() == FIELDS, "Invalid LAB-01 specification fields.")
+    _require(
+        isinstance(spec, dict)
+        and FIELDS.issubset(spec.keys())
+        and spec.keys() <= (FIELDS | {"ipv4_egress"})
+        and type(spec.get("ipv4_egress", False)) is bool,
+        "Invalid LAB-01 specification fields.",
+    )
     _require(_token(spec["instance_id"], r"[1-9][0-9]{0,19}"), "A stable GCE instance ID is required.")
     _require(_token(spec["ssh_user"], r"[a-zA-Z_][a-zA-Z0-9_-]{0,31}"), "Invalid SSH login name.")
     _require(_key(spec["host_key"], ssh=True), "A verified OpenSSH Ed25519 host public key is required.")

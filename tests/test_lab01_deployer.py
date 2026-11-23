@@ -527,3 +527,42 @@ def test_lab01_live_observe_tolerates_empty_iproute2_wireguard_link_objects(monk
     assert result["wireguard_tools"] == "1.0.20210914-1ubuntu4"
     assert result["wg0_exists"] is False
     assert result["wg0_public_key"] == ""
+
+
+def test_round2_ipv4_egress_spec_validation_and_nftables_rules(lab_spec, monkeypatch):
+    import importlib.util
+    import types
+
+    from pvm.lab01 import validate_spec
+
+    egress_spec = {
+        **lab_spec,
+        "server_address": "10.200.0.1/24",
+        "peer_address": "10.200.0.2/32",
+        "ipv4_egress": True,
+    }
+    validate_spec(egress_spec)
+    with pytest.raises(Lab01Error):
+        validate_spec({**lab_spec, "ipv4_egress": "yes"})
+
+    fake_ansible = types.ModuleType("ansible")
+    fake_mu = types.ModuleType("ansible.module_utils")
+    fake_basic = types.ModuleType("ansible.module_utils.basic")
+    fake_basic.AnsibleModule = object
+    monkeypatch.setitem(sys.modules, "ansible", fake_ansible)
+    monkeypatch.setitem(sys.modules, "ansible.module_utils", fake_mu)
+    monkeypatch.setitem(sys.modules, "ansible.module_utils.basic", fake_basic)
+
+    module_path = PROJECT_ROOT / "ansible" / "lab01" / "library" / "lab01_live.py"
+    spec = importlib.util.spec_from_file_location("lab01_live_egress_test", module_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    desired = mod.desired_config(egress_spec)
+    assert desired["ipv4_egress"] is True
+    rules = mod.render_rules(desired).decode("utf-8")
+    assert "chain postrouting" in rules
+    assert 'oifname "ens4" ip saddr 10.200.0.2/32 masquerade' in rules
+    assert "169.254.0.0/16" in rules
+    assert "10.0.0.0/8" in rules
+    assert 'iifname "wg0" meta nfproto != ipv4 drop' in rules

@@ -40,6 +40,7 @@
         source_cidr: "{{ lab01_source_cidr | default('') }}"
         peer_public_key: "{{ lab01_peer_public_key | default('') }}"
         server_public_key: "{{ lab01_server_public_key | default('') }}"
+        ipv4_egress: "{{ lab01_ipv4_egress | default(false) }}"
         private_key: "{{ lookup('pvm_lab01_secret', lab01_private_key_fd) if lab01_action == 'install' else '' }}"
       register: lab01_native_result
 
