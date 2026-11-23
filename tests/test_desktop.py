@@ -130,3 +130,59 @@ def test_missing_workspace_is_not_created_and_can_be_opened_after_initialization
     assert "node.example.test:51820" in detail
 
     assert workspace_files() == before
+
+
+def test_load_lab01_workspace_reads_public_observation_and_journal(tmp_path):
+    import json
+    import sqlite3
+    from pvm.desktop_data import load_workspace
+
+    ws = tmp_path / "lab01-ws"
+    ws.mkdir()
+    (ws / "lab01-spec.json").write_text(json.dumps({
+        "instance_id": "12345",
+        "endpoint": "198.51.100.10",
+        "source_cidr": "203.0.113.5/32",
+        "server_address": "10.203.218.1/24",
+        "peer_address": "10.203.218.2/32",
+        "revision": "lab01-win-tunnel-v2",
+    }), encoding="utf-8")
+    (ws / "lab01-observation.json").write_text(json.dumps({
+        "observed_at": 1795427218,
+        "cloud": {"endpoint": "198.51.100.10"},
+        "guest": {
+            "wg0_exists": True,
+            "wg0_listen_port": "51820",
+            "ipv4_forwarding": "0",
+            "pending": False,
+            "units": {"wg-quick@wg0.service": {"ActiveState": "active"}},
+            "owner": {"config": {"revision": "lab01-win-tunnel-v2"}},
+        },
+    }), encoding="utf-8")
+    digest = "a" * 64
+    (ws / f"lab01-plan-{digest}.json").write_text(json.dumps({
+        "digest": digest,
+        "action": "install",
+        "target": {"name": "vpn-lab-01"},
+        "spec": {
+            "revision": "lab01-win-tunnel-v2",
+            "source_cidr": "203.0.113.5/32",
+            "server_address": "10.203.218.1/24",
+            "peer_address": "10.203.218.2/32",
+        },
+        "observation": {"observed_at": 1795427218, "guest": {"wg0_exists": False, "ipv4_forwarding": "0"}},
+        "expires_at": 1795428118,
+    }), encoding="utf-8")
+    with sqlite3.connect(tmp_path / "lab01-attempts.sqlite3") as db:
+        db.execute("CREATE TABLE attempts (digest TEXT PRIMARY KEY, target TEXT NOT NULL, status TEXT NOT NULL)")
+        db.execute("INSERT INTO attempts VALUES (?, ?, ?)", (digest, "12345", "applied"))
+
+    data = load_workspace(ws, device="win-host")
+    assert data["access"] == "eligible"
+    assert data["nodes"][0]["resource"] == "vpn-lab-01"
+    assert data["nodes"][0]["endpoint"] == "198.51.100.10:51820"
+    assert data["nodes"][0]["status"] == "enabled"
+    assert data["nodes"][0]["revision"] == "lab01-win-tunnel-v2"
+    assert len(data["plans"]) == 1
+    assert data["plans"][0]["id"] == "install-aaaaaaaa"
+    assert data["plans"][0]["result"]["state"] == "succeeded"
