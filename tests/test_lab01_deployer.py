@@ -566,3 +566,17 @@ def test_round2_ipv4_egress_spec_validation_and_nftables_rules(lab_spec, monkeyp
     assert "169.254.0.0/16" in rules
     assert "10.0.0.0/8" in rules
     assert 'iifname "wg0" meta nfproto != ipv4 drop' in rules
+
+
+def test_render_clash_profile_produces_standalone_wireguard_yaml(lab_spec):
+    from pvm.lab01 import render_clash_profile
+
+    yaml_text = render_clash_profile(lab_spec, SYNTHETIC_SECRET)
+    assert "type: wireguard" in yaml_text
+    assert f"server: {lab_spec['endpoint']}" in yaml_text
+    assert "port: 51820" in yaml_text
+    assert "ip: 192.0.2.2" in yaml_text
+    assert f'public-key: "{lab_spec["server_public_key"]}"' in yaml_text
+    assert 'name: "Personal VPN"' in yaml_text
+    assert "GEOIP,CN,DIRECT" in yaml_text
+    assert "MATCH,Personal VPN" in yaml_text

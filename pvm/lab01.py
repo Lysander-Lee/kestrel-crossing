@@ -301,6 +301,64 @@ def execute_plan(plan, approval, runner, journal, resolve_secret, *, clock=time.
     return status
 
 
+
+def render_clash_profile(spec, client_private_key: bytes, *, name: str = "vpn-lab-01") -> str:
+    """Render a standalone Clash Meta (Mihomo) WireGuard profile for local import."""
+    validate_spec(spec)
+    _require(
+        isinstance(client_private_key, bytes) and len(client_private_key) == 32 and any(client_private_key),
+        "LAB-01 client WireGuard secret has an invalid format.",
+    )
+    _require(_token(name, r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}"), "Invalid Clash proxy name.")
+    peer_ip = str(ipaddress.IPv4Interface(spec["peer_address"]).ip)
+    priv_b64 = base64.b64encode(client_private_key).decode("ascii")
+    return (
+        "# Personal VPN Manager - Standalone Clash Meta (Mihomo) Profile\n"
+        "# Sensitive: contains local client WireGuard private key. Do not commit or share.\n"
+        "mixed-port: 7897\n"
+        "allow-lan: false\n"
+        "mode: rule\n"
+        "log-level: info\n"
+        "ipv6: false\n"
+        "dns:\n"
+        "  enable: true\n"
+        "  enhanced-mode: fake-ip\n"
+        "  nameserver:\n"
+        "    - 223.5.5.5\n"
+        "    - 119.29.29.29\n"
+        "  fallback:\n"
+        "    - 1.1.1.1\n"
+        "    - 8.8.8.8\n"
+        "proxies:\n"
+        f'  - name: "{name}"\n'
+        "    type: wireguard\n"
+        f'    server: {spec["endpoint"]}\n'
+        "    port: 51820\n"
+        f"    ip: {peer_ip}\n"
+        f'    public-key: "{spec["server_public_key"]}"\n'
+        f'    private-key: "{priv_b64}"\n'
+        "    mtu: 1420\n"
+        "    udp: true\n"
+        "    remote-dns-resolve: true\n"
+        "    dns:\n"
+        "      - 1.1.1.1\n"
+        "      - 8.8.8.8\n"
+        "proxy-groups:\n"
+        '  - name: "Personal VPN"\n'
+        "    type: select\n"
+        "    proxies:\n"
+        f'      - "{name}"\n'
+        "      - DIRECT\n"
+        "rules:\n"
+        "  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve\n"
+        "  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve\n"
+        "  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve\n"
+        "  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve\n"
+        "  - GEOIP,CN,DIRECT\n"
+        '  - MATCH,Personal VPN\n'
+    )
+
+
 def _resolve_native(ref):
     from .adapters.secrets import SecretRef, open_windows_dpapi_store
 
@@ -356,6 +414,10 @@ def main(argv=None):
     apply.add_argument("digest")
     apply.add_argument("--identity-file", required=True)
     commands.add_parser("status")
+    export_clash = commands.add_parser("export-clash")
+    export_clash.add_argument("--client-key-id", default="lab01-windows-client")
+    export_clash.add_argument("--client-key-version", type=int, default=1)
+    export_clash.add_argument("--output", default="vpn-lab01-clash.yaml")
     args = parser.parse_args(argv)
     try:
         if sys.platform == "win32":
@@ -421,6 +483,38 @@ def main(argv=None):
             spec = read("lab01-spec.json")
             validate_spec(spec)
             print(json.dumps(journal.status(spec["instance_id"]), ensure_ascii=True))
+        elif args.command == "export-clash":
+            spec = read("lab01-spec.json")
+            validate_spec(spec)
+            _require(_token(args.output, r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}"), "Invalid Clash output filename.")
+            client_ref = {
+                "logical_key_id": args.client_key_id,
+                "version": args.client_key_version,
+                "kind": "wireguard-private-key",
+                "fingerprint": None,
+                "custody": "local",
+            }
+            try:
+                client_key = _resolve_native(client_ref)
+            except Exception:
+                raise Lab01Error("LAB-01 client secret reference could not be resolved.") from None
+            try:
+                content = render_clash_profile(spec, client_key)
+                target = _operator_file(root, args.output)
+                with tempfile.NamedTemporaryFile(dir=root, delete=False) as stream:
+                    staging = Path(stream.name)
+                    try:
+                        stream.write(content.encode("utf-8"))
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                        stream.close()
+                        os.replace(staging, target)
+                    finally:
+                        stream.close()
+                        staging.unlink(missing_ok=True)
+            finally:
+                del client_key
+            print(f"Clash Meta profile exported to {target}")
         else:
             plan = read(plan_name(args.digest))
             approval = journal.approval(args.digest)
