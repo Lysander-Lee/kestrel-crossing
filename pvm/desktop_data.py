@@ -77,7 +77,16 @@ def _job_sort_key(job: dict) -> tuple[int, str]:
 
 
 
-def _lab01_changes(plan: dict) -> list[dict]:
+_ATTEMPT_STATUS_MAP = {
+    "applied": ("succeeded", "post_state_verified"),
+    "pending": ("paused", "adapter_outcome_unknown"),
+    "rolled_back": ("failed", "operation_cancelled"),
+    "reconciled": ("cancelled", "observation_inconclusive"),
+    "expired": ("cancelled", "operation_cancelled"),
+}
+
+
+def _node_plan_changes(plan: dict) -> list[dict]:
     spec = plan.get("spec") or {}
     guest = (plan.get("observation") or {}).get("guest") or {}
     owner_cfg = (guest.get("owner") or {}).get("config") or {}
@@ -97,6 +106,64 @@ def _lab01_changes(plan: dict) -> list[dict]:
         {"field": "wg0_exists", "before": bool(guest.get("wg0_exists")), "after": True},
         {"field": "ipv4_forwarding", "before": guest.get("ipv4_forwarding"), "after": "1" if spec.get("ipv4_egress") else "0"},
     ]
+
+
+def _derive_live_node_status(guest: dict, has_observation: bool) -> str:
+    wg_unit = (guest.get("units") or {}).get("wg-quick@wg0.service") or {}
+    if guest.get("pending"):
+        return "paused"
+    if guest.get("wg0_exists") and wg_unit.get("ActiveState") == "active":
+        return "enabled"
+    return "disabled" if has_observation else "unobserved"
+
+
+def _read_attempts_readonly(db_path: Path, target: str | None = None) -> tuple[dict[tuple[str, str], str], bool]:
+    if not db_path.is_file() or db_path.is_symlink():
+        return {}, False
+    uri = db_path.resolve().as_uri() + "?mode=ro"
+    with sqlite3.connect(uri, uri=True, timeout=2) as conn:
+        if target is None:
+            rows = conn.execute("SELECT target, digest, status FROM attempts ORDER BY rowid").fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT target, digest, status FROM attempts WHERE target = ? ORDER BY rowid",
+                (target,),
+            ).fetchall()
+    return {(str(row_target), str(digest)): str(status) for row_target, digest, status in rows}, True
+
+
+def _build_plan_entry(
+    plan: dict,
+    *,
+    resource: str,
+    raw_status: str | None,
+) -> tuple[dict, dict | None]:
+    digest = plan["digest"]
+    observed_at = int(plan["observation"]["observed_at"])
+    expires_at = int(plan["expires_at"])
+    short_id = f"{plan.get('action', 'plan')}-{digest[:8]}"
+    job = None
+    if raw_status is not None:
+        state, reason = _ATTEMPT_STATUS_MAP.get(raw_status, ("unknown", "observation_inconclusive"))
+        job = {
+            "id": short_id,
+            "resource": resource,
+            "state": state,
+            "reason": reason,
+            "epoch": 1,
+            "started_at": observed_at,
+            "updated_at": observed_at,
+        }
+    plan_entry = {
+        "id": short_id,
+        "resource": resource,
+        "risk": "R2",
+        "created_at": observed_at,
+        "expires_at": expires_at,
+        "changes": _node_plan_changes(plan),
+        "result": job,
+    }
+    return plan_entry, job
 
 
 def _load_lab01_workspace(path: Path, *, device: str) -> dict:
@@ -127,36 +194,19 @@ def _load_lab01_workspace(path: Path, *, device: str) -> dict:
     guest = guest if isinstance(guest, dict) else {}
     cloud = cloud if isinstance(cloud, dict) else {}
 
-    attempts: dict[str, str] = {}
+    attempts: dict[tuple[str, str], str] = {}
     journal_candidates = [path.parent / "lab01-attempts.sqlite3"]
     local_app = os.environ.get("LOCALAPPDATA")
     if local_app:
         journal_candidates.append(Path(local_app) / "PersonalVPNManager-lab01" / "lab01-attempts.sqlite3")
     journal_found = False
     for db_path in journal_candidates:
-        if db_path.is_file() and not db_path.is_symlink():
-            try:
-                uri = db_path.resolve().as_uri() + "?mode=ro"
-                with sqlite3.connect(uri, uri=True, timeout=2) as conn:
-                    rows = conn.execute(
-                        "SELECT digest, status FROM attempts WHERE target = ? ORDER BY rowid",
-                        (spec["instance_id"],),
-                    ).fetchall()
-                attempts = {str(digest): str(status) for digest, status in rows}
-                journal_found = True
+        try:
+            attempts, journal_found = _read_attempts_readonly(db_path, spec["instance_id"])
+            if journal_found:
                 break
-            except (OSError, sqlite3.Error):
-                warnings.append("无法以只读方式读取 LAB-01 审批执行账本。")
-
-    wg_unit = (guest.get("units") or {}).get("wg-quick@wg0.service") or {}
-    if guest.get("pending"):
-        node_status = "paused"
-    elif guest.get("wg0_exists") and wg_unit.get("ActiveState") == "active":
-        node_status = "enabled"
-    elif observation is not None:
-        node_status = "disabled"
-    else:
-        node_status = "unobserved"
+        except (OSError, sqlite3.Error):
+            warnings.append("无法以只读方式读取 LAB-01 审批执行账本。")
 
     listen_port = guest.get("wg0_listen_port") or "51820"
     endpoint_ip = cloud.get("endpoint") or spec.get("endpoint") or ""
@@ -167,17 +217,10 @@ def _load_lab01_workspace(path: Path, *, device: str) -> dict:
         "provider": "gcp",
         "region": "us-west1-a",
         "endpoint": f"{endpoint_ip}:{listen_port}" if endpoint_ip else "",
-        "status": node_status,
+        "status": _derive_live_node_status(guest, observation is not None),
         "revision": active_revision,
     }
 
-    status_map = {
-        "applied": ("succeeded", "post_state_verified"),
-        "pending": ("paused", "adapter_outcome_unknown"),
-        "rolled_back": ("failed", "operation_cancelled"),
-        "reconciled": ("cancelled", "observation_inconclusive"),
-        "expired": ("cancelled", "operation_cancelled"),
-    }
     plans: list[dict] = []
     jobs: list[dict] = []
     for plan_file in sorted(path.glob("lab01-plan-*.json")):
@@ -188,37 +231,18 @@ def _load_lab01_workspace(path: Path, *, device: str) -> dict:
             digest = plan["digest"]
             if plan_file.name != f"lab01-plan-{digest}.json":
                 continue
-            observed_at = int(plan["observation"]["observed_at"])
-            expires_at = int(plan["expires_at"])
+            resource = (plan.get("target") or {}).get("name") or "vpn-lab-01"
+            plan_entry, job = _build_plan_entry(
+                plan,
+                resource=resource,
+                raw_status=attempts.get((spec["instance_id"], digest)),
+            )
         except (OSError, ValueError, KeyError, TypeError):
             warnings.append(f"忽略格式无效的 LAB-01 计划文件：{plan_file.name}。")
             continue
-
-        short_id = f"{plan.get('action', 'plan')}-{digest[:8]}"
-        resource = (plan.get("target") or {}).get("name") or "vpn-lab-01"
-        raw_status = attempts.get(digest)
-        job = None
-        if raw_status is not None:
-            state, reason = status_map.get(raw_status, ("unknown", "observation_inconclusive"))
-            job = {
-                "id": short_id,
-                "resource": resource,
-                "state": state,
-                "reason": reason,
-                "epoch": 1,
-                "started_at": observed_at,
-                "updated_at": observed_at,
-            }
+        plans.append(plan_entry)
+        if job is not None:
             jobs.append(job)
-        plans.append({
-            "id": short_id,
-            "resource": resource,
-            "risk": "R2",
-            "created_at": observed_at,
-            "expires_at": expires_at,
-            "changes": _lab01_changes(plan),
-            "result": job,
-        })
 
     plans.sort(key=lambda item: (-item["created_at"], item["id"]))
     jobs.sort(key=_job_sort_key)
@@ -239,6 +263,7 @@ def _load_lab01_workspace(path: Path, *, device: str) -> dict:
 
     applied_count = sum(1 for status in attempts.values() if status == "applied")
     return {
+        "workspace_kind": "lab01",
         "device": device,
         "epoch": applied_count or (1 if observation is not None else 0),
         "access": access,
@@ -250,13 +275,122 @@ def _load_lab01_workspace(path: Path, *, device: str) -> dict:
     }
 
 
+def _load_multi_node_workspace(path: Path, *, device: str) -> dict:
+    import json
+
+    nodes_root = path / "nodes"
+    if nodes_root.is_symlink() or not nodes_root.is_dir():
+        raise DesktopWorkspaceError("无法读取通用多节点工作区目录。")
+
+    warnings: list[str] = []
+    attempts: dict[tuple[str, str], str] = {}
+    journal_found = False
+    try:
+        attempts, journal_found = _read_attempts_readonly(path / "nodes-attempts.sqlite3")
+    except (OSError, sqlite3.Error):
+        warnings.append("无法以只读方式读取多节点审批执行账本。")
+
+    nodes: list[dict] = []
+    plans: list[dict] = []
+    jobs: list[dict] = []
+    any_guest_pending = False
+
+    for node_dir in sorted(nodes_root.iterdir()):
+        if node_dir.is_symlink() or not node_dir.is_dir():
+            continue
+        spec_path = node_dir / "spec.json"
+        if spec_path.is_symlink() or not spec_path.is_file():
+            continue
+        try:
+            spec = json.loads(spec_path.read_text(encoding="utf-8"))
+            node_id = spec["node_id"]
+            if not isinstance(node_id, str) or node_id != node_dir.name:
+                raise ValueError("node_id mismatch")
+        except (OSError, ValueError, KeyError, TypeError):
+            warnings.append(f"忽略格式无效的节点配置：{node_dir.name}。")
+            continue
+
+        observation = None
+        obs_path = node_dir / "observation.json"
+        if obs_path.is_file() and not obs_path.is_symlink():
+            try:
+                observation = json.loads(obs_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                warnings.append(f"无法读取节点 {node_id} 最近一次观测记录。")
+        guest = (observation or {}).get("guest") if isinstance(observation, dict) else {}
+        guest = guest if isinstance(guest, dict) else {}
+        if guest.get("pending"):
+            any_guest_pending = True
+
+        owner_cfg = (guest.get("owner") or {}).get("config") if isinstance(guest.get("owner"), dict) else {}
+        listen_port = guest.get("wg0_listen_port") or spec.get("listen_port", 51820)
+        nodes.append({
+            "resource": node_id,
+            "provider": str(spec.get("provider") or "manual"),
+            "region": str(spec.get("region") or ""),
+            "endpoint": f"{spec['endpoint']}:{listen_port}",
+            "status": _derive_live_node_status(guest, observation is not None),
+            "revision": (owner_cfg or {}).get("revision") or spec.get("revision") or "",
+        })
+
+        for plan_file in sorted(node_dir.glob("plan-*.json")):
+            if plan_file.is_symlink() or not plan_file.is_file():
+                continue
+            try:
+                plan = json.loads(plan_file.read_text(encoding="utf-8"))
+                digest = plan["digest"]
+                if plan_file.name != f"plan-{digest}.json":
+                    continue
+                plan_entry, job = _build_plan_entry(
+                    plan,
+                    resource=node_id,
+                    raw_status=attempts.get((node_id, digest)),
+                )
+            except (OSError, ValueError, KeyError, TypeError):
+                warnings.append(f"忽略格式无效的节点计划文件：{node_id}/{plan_file.name}。")
+                continue
+            plans.append(plan_entry)
+            if job is not None:
+                jobs.append(job)
+
+    plans.sort(key=lambda item: (-item["created_at"], item["id"]))
+    jobs.sort(key=_job_sort_key)
+
+    has_pending = any_guest_pending or any(status == "pending" for status in attempts.values())
+    if has_pending:
+        access = "blocked"
+        warnings.append("检测到未结清的多节点执行记录，写入已暂停等待人工对账。")
+    elif journal_found:
+        access = "eligible"
+    else:
+        access = "unbound"
+
+    if not nodes:
+        warnings.append("当前通用多节点工作区暂未登记节点，可点击「新增节点」或使用 CLI 添加。")
+
+    applied_count = sum(1 for status in attempts.values() if status == "applied")
+    return {
+        "workspace_kind": "multi-node",
+        "device": device,
+        "epoch": applied_count or (1 if nodes else 0),
+        "access": access,
+        "nodes": nodes,
+        "plans": plans,
+        "jobs": jobs,
+        "migrations": [],
+        "warnings": warnings,
+    }
+
+
 def load_workspace(path: Path, *, device: str) -> dict:
-    """Read an existing simulator or LAB-01 workspace in read-only mode."""
+    """Read an existing simulator, LAB-01, or generic multi-node workspace."""
     candidate = Path(path)
-    if candidate.drive.startswith("\\\\"):
+    if candidate.drive.startswith("\\"):
         raise DesktopWorkspaceError("请选择本地磁盘上的工作区。")
     if (candidate / "lab01-spec.json").is_file() and not (candidate / "pvm.sqlite3").is_file():
         return _load_lab01_workspace(candidate, device=device)
+    if (candidate / "nodes").is_dir() and not (candidate / "pvm.sqlite3").is_file():
+        return _load_multi_node_workspace(candidate, device=device)
     try:
         from .adapters.fencing import FencedWorkspace
         from .adapters.offline import FakeBackend, FakeProvider

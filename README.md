@@ -60,6 +60,30 @@ $plan = & $python -B -m pvm --workspace $workspace plan node-a | ConvertFrom-Jso
 
 该功能适用于同一台 Windows 上受信任的本地目录。独立账本的签发及候选库激活仍由交接接口处理。整盘复制和跨设备的写入权隔离需要单独验证。
 
+## 通用多节点管理与 Clash 同步
+
+`python -m pvm.nodes` 支持通过系统自带原生 OpenSSH（无需 WSL 或 Ansible）管理任意 Ubuntu 22.04/24.04 或 Debian 12 VPS，并自动分配隧道子网、托管 DPAPI 密钥、探测公网出口网卡以及聚合导出 Clash Meta（Mihomo）配置。
+
+```powershell
+# 只读导入已有的 LAB-01 节点
+py -3.12 -B -m pvm.nodes --workspace $multiWs import-lab01 --from $lab01Ws
+
+# 快速登记新节点（自动分配子网与密钥，支持 --fetch-host-key 扫描 Ed25519 指纹）
+py -3.12 -B -m pvm.nodes --workspace $multiWs add --name jp-tokyo-01 --endpoint 203.0.113.50 --provider vultr --region Tokyo --fetch-host-key
+
+# 观测 → 计划 → 批准 → 应用
+py -3.12 -B -m pvm.nodes --workspace $multiWs observe jp-tokyo-01 --identity-file $sshKey
+py -3.12 -B -m pvm.nodes --workspace $multiWs plan jp-tokyo-01 install
+py -3.12 -B -m pvm.nodes --workspace $multiWs approve jp-tokyo-01 <PLAN_SHA256>
+py -3.12 -B -m pvm.nodes --workspace $multiWs apply jp-tokyo-01 <PLAN_SHA256> --identity-file $sshKey
+
+# 导出多节点独立 Clash 配置，或启动仅限 127.0.0.1 带随机令牌的临时订阅服务
+py -3.12 -B -m pvm.nodes --workspace $multiWs export-clash
+py -3.12 -B -m pvm.nodes --workspace $multiWs serve-clash
+```
+
+使用 `py -3.12 -B -m pvm.desktop --workspace $multiWs` 打开多节点工作区后，也可直接在工具栏点击「新增节点」或「导出 Clash 配置」。
+
 ## 本地验证
 
 ```powershell

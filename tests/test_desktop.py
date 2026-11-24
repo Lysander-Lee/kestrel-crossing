@@ -186,3 +186,47 @@ def test_load_lab01_workspace_reads_public_observation_and_journal(tmp_path):
     assert len(data["plans"]) == 1
     assert data["plans"][0]["id"] == "install-aaaaaaaa"
     assert data["plans"][0]["result"]["state"] == "succeeded"
+
+
+def test_desktop_enables_multi_node_actions_and_exports_clash(desktop_root: tk.Tk, tmp_path: Path, monkeypatch) -> None:
+    import json
+    from pvm.nodes import import_lab01_workspace
+
+    desktop = Desktop(desktop_root, device="win-host")
+    assert str(desktop.export_clash_btn.cget("state")) == "disabled"
+    assert str(desktop.add_node_btn.cget("state")) == "disabled"
+
+    lab01_ws = tmp_path / "lab01-src"
+    lab01_ws.mkdir(mode=0o700)
+    (lab01_ws / "lab01-spec.json").write_text(json.dumps({
+        "instance_id": "12345",
+        "endpoint": "198.51.100.10",
+        "ssh_user": "Admin",
+        "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMD",
+        "source_cidr": "203.0.113.5/32",
+        "server_address": "10.203.218.1/24",
+        "peer_address": "10.203.218.2/32",
+        "server_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=",
+        "peer_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI=",
+        "ipv4_egress": True,
+        "revision": "lab01-win-egress-v1",
+        "secret_ref": {
+            "logical_key_id": "lab01-server",
+            "version": 1,
+            "kind": "wireguard-private-key",
+            "fingerprint": None,
+            "custody": "local",
+        },
+    }), encoding="utf-8")
+    multi_ws = tmp_path / "multi-ws"
+    multi_ws.mkdir(mode=0o700)
+    import_lab01_workspace(multi_ws, lab01_ws)
+
+    assert desktop.open_workspace(multi_ws) is True
+    assert str(desktop.export_clash_btn.cget("state")) == "normal"
+    assert str(desktop.add_node_btn.cget("state")) == "normal"
+
+    monkeypatch.setattr("pvm.nodes._resolve_native", lambda _ref: bytes(range(33, 65)))
+    exported = desktop.export_clash()
+    assert exported.is_file()
+    assert "Personal VPN" in exported.read_text(encoding="utf-8")

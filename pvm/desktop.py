@@ -9,7 +9,7 @@ import sqlite3
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog, ttk
+from tkinter import filedialog, messagebox, ttk
 from tkinter.font import Font
 
 from .desktop_data import demo_workspace, load_workspace
@@ -165,6 +165,14 @@ class Desktop:
             side="right", padx=(0, 18), pady=11)
         ttk.Button(toolbar, text="打开工作区", style="Pvm.TButton", command=self._choose_workspace).pack(
             side="right", padx=(0, 9), pady=11)
+        self.export_clash_btn = ttk.Button(
+            toolbar, text="导出 Clash 配置", style="Pvm.TButton", command=self._on_export_clash, state="disabled",
+        )
+        self.export_clash_btn.pack(side="right", padx=(0, 9), pady=11)
+        self.add_node_btn = ttk.Button(
+            toolbar, text="新增节点", style="Pvm.TButton", command=self._open_add_node_dialog, state="disabled",
+        )
+        self.add_node_btn.pack(side="right", padx=(0, 9), pady=11)
         self._text(toolbar, variable=self.source, bg=PAPER, font=self.strong).pack(
             side="left", fill="x", expand=True, padx=22)
         notice = self._text(surface, variable=self.notice, font=self.small, fg=MUTED, justify="left")
@@ -175,7 +183,7 @@ class Desktop:
         self.root.bind("<Control-r>", lambda _event: self.refresh())
 
     def _choose_workspace(self) -> None:
-        selected = filedialog.askdirectory(parent=self.root, title="选择包含 SQLite 数据库的工作区", mustexist=True)
+        selected = filedialog.askdirectory(parent=self.root, title="选择本地工作区目录", mustexist=True)
         if selected:
             self.open_workspace(Path(selected))
 
@@ -192,6 +200,7 @@ class Desktop:
         self.source.set(f"{candidate.name}  /  只读工作区")
         warnings = data.get("warnings") or []
         self.notice.set(f"来源  {candidate}" + (f"\n{'  '.join(warnings)}" if warnings else ""))
+        self._update_toolbar_actions()
         self.show(self.current)
         return True
 
@@ -201,15 +210,179 @@ class Desktop:
         self.data = demo_workspace()
         self.source.set("离线演示  /  合成数据")
         self.notice.set("当前视图使用合成数据，可以打开本地工作区查看已保存的记录。")
+        self._update_toolbar_actions()
         self.show(self.current)
 
     def refresh(self) -> None:
         if self.path is None:
             self.data = demo_workspace()
+            self._update_toolbar_actions()
             self.show(self.current)
             self.notice.set("已刷新合成数据。")
         else:
             self.open_workspace(self.path)
+
+    def _update_toolbar_actions(self) -> None:
+        kind = self.data.get("workspace_kind")
+        can_export = self.path is not None and kind in ("multi-node", "lab01") and bool(self.data.get("nodes"))
+        can_add = self.path is not None and kind == "multi-node"
+        self.export_clash_btn.configure(state="normal" if can_export else "disabled")
+        self.add_node_btn.configure(state="normal" if can_add else "disabled")
+
+    def export_clash(self) -> Path:
+        if self.path is None:
+            raise RuntimeError("请先打开本地工作区。")
+        kind = self.data.get("workspace_kind")
+        if kind == "multi-node":
+            from .nodes import export_clash_to_workspace
+
+            target = export_clash_to_workspace(self.path)
+        elif kind == "lab01":
+            import os
+            import tempfile
+            from .lab01 import _resolve_native, render_clash_profile, validate_spec
+
+            spec = json.loads((self.path / "lab01-spec.json").read_text(encoding="utf-8"))
+            validate_spec(spec)
+            client_key = _resolve_native({
+                "logical_key_id": "lab01-windows-client",
+                "version": 1,
+                "kind": "wireguard-private-key",
+                "fingerprint": None,
+                "custody": "local",
+            })
+            try:
+                content = render_clash_profile(spec, client_key)
+            finally:
+                del client_key
+            target = self.path / "vpn-lab01-clash.yaml"
+            with tempfile.NamedTemporaryFile(dir=self.path, delete=False) as stream:
+                staging = Path(stream.name)
+                try:
+                    stream.write(content.encode("utf-8"))
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                    stream.close()
+                    os.replace(staging, target)
+                finally:
+                    stream.close()
+                    staging.unlink(missing_ok=True)
+        else:
+            raise RuntimeError("当前工作区类型不支持 Clash 配置导出。")
+        self.notice.set(f"已导出 Clash 配置：{target}")
+        return target
+
+    def _on_export_clash(self) -> None:
+        try:
+            target = self.export_clash()
+        except Exception as exc:
+            self.notice.set(f"导出 Clash 配置失败：{exc}")
+            messagebox.showerror("导出失败", str(exc), parent=self.root)
+            return
+        messagebox.showinfo("导出成功", f"已导出独立 Clash Meta 配置文件：\n{target}", parent=self.root)
+
+    def _open_add_node_dialog(self) -> None:
+        if self.path is None or self.data.get("workspace_kind") != "multi-node":
+            return
+        from .adapters.ssh_runner import SshRunnerError, fetch_host_key, parse_ed25519_host_key
+        from .nodes import NodeError, onboard_node
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("新增 VPS 节点（通用 Linux）")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        dialog.configure(background=PAPER)
+        dialog.resizable(False, False)
+
+        fields = {
+            "node_id": tk.StringVar(master=dialog, value=""),
+            "endpoint": tk.StringVar(master=dialog, value=""),
+            "ssh_user": tk.StringVar(master=dialog, value="root"),
+            "ssh_port": tk.StringVar(master=dialog, value="22"),
+            "provider": tk.StringVar(master=dialog, value="manual"),
+            "region": tk.StringVar(master=dialog, value=""),
+            "source_cidr": tk.StringVar(master=dialog, value="0.0.0.0/0"),
+            "host_key": tk.StringVar(master=dialog, value=""),
+        }
+        egress_var = tk.BooleanVar(master=dialog, value=True)
+        status_var = tk.StringVar(master=dialog, value="填写公网 IP 后可点击「抓取指纹」自动读取 Ed25519 主机公钥。")
+
+        form = tk.Frame(dialog, bg=PAPER, padx=18, pady=14)
+        form.pack(fill="both", expand=True)
+
+        rows = (
+            ("节点名称 (node_id)", "node_id"),
+            ("公网 IPv4", "endpoint"),
+            ("SSH 用户名", "ssh_user"),
+            ("SSH 端口", "ssh_port"),
+            ("云厂商 (如 vultr / manual)", "provider"),
+            ("地区备注 (如 Tokyo)", "region"),
+            ("UDP 来源白名单 (0.0.0.0/0 或 /32)", "source_cidr"),
+        )
+        for idx, (label, key) in enumerate(rows):
+            self._text(form, label, bg=PAPER, font=self.small, fg=MUTED).grid(row=idx, column=0, sticky="w", pady=4, padx=(0, 12))
+            ttk.Entry(form, textvariable=fields[key], width=42).grid(row=idx, column=1, columnspan=2, sticky="ew", pady=4)
+
+        hk_row = len(rows)
+        self._text(form, "SSH 主机公钥 (ssh-ed25519)", bg=PAPER, font=self.small, fg=MUTED).grid(
+            row=hk_row, column=0, sticky="w", pady=4, padx=(0, 12),
+        )
+        ttk.Entry(form, textvariable=fields["host_key"], width=32).grid(row=hk_row, column=1, sticky="ew", pady=4)
+
+        def on_fetch_host_key() -> None:
+            try:
+                port = int(fields["ssh_port"].get().strip() or "22")
+                scanned = fetch_host_key(fields["endpoint"].get().strip(), ssh_port=port)
+                fields["host_key"].set(scanned["host_key"])
+                status_var.set(f"已抓取公钥，请核对指纹：{scanned['fingerprint']}")
+            except (ValueError, SshRunnerError) as exc:
+                status_var.set(f"抓取失败：{exc}")
+
+        ttk.Button(form, text="抓取指纹", style="Pvm.TButton", command=on_fetch_host_key).grid(
+            row=hk_row, column=2, sticky="e", padx=(6, 0), pady=4,
+        )
+        tk.Checkbutton(
+            form,
+            text="开启 IPv4 公网出口转发与 SNAT（默认开启，自动隔离内网与 Metadata）",
+            variable=egress_var,
+            bg=PAPER,
+            fg=INK,
+            activebackground=PAPER,
+            font=self.normal,
+        ).grid(row=hk_row + 1, column=0, columnspan=3, sticky="w", pady=(8, 4))
+
+        self._text(form, variable=status_var, bg=PAPER, fg=MUTED, font=self.small, wraplength=440).grid(
+            row=hk_row + 2, column=0, columnspan=3, sticky="w", pady=(4, 10),
+        )
+
+        def on_save() -> None:
+            try:
+                port = int(fields["ssh_port"].get().strip() or "22")
+                spec = onboard_node(
+                    self.path,
+                    node_id=fields["node_id"].get().strip(),
+                    endpoint=fields["endpoint"].get().strip(),
+                    ssh_user=fields["ssh_user"].get().strip() or "root",
+                    ssh_port=port,
+                    provider=fields["provider"].get().strip() or "manual",
+                    region=fields["region"].get().strip(),
+                    source_cidr=fields["source_cidr"].get().strip() or "0.0.0.0/0",
+                    ipv4_egress=bool(egress_var.get()),
+                    host_key=fields["host_key"].get().strip() or None,
+                    do_fetch_host_key=False,
+                )
+                fp = parse_ed25519_host_key(spec["host_key"])["fingerprint"]
+            except (ValueError, NodeError, SshRunnerError) as exc:
+                status_var.set(f"保存失败：{exc}")
+                return
+            dialog.destroy()
+            self.refresh()
+            self.notice.set(f"已登记节点 {spec['node_id']}（子网 {spec['server_address']}，主机指纹 {fp}）。")
+
+        buttons = tk.Frame(form, bg=PAPER)
+        buttons.grid(row=hk_row + 3, column=0, columnspan=3, sticky="e")
+        ttk.Button(buttons, text="取消", style="Pvm.TButton", command=dialog.destroy).pack(side="right", padx=(8, 0))
+        ttk.Button(buttons, text="保存并登记", style="Pvm.TButton", command=on_save).pack(side="right")
 
     def _heading(self, title, note) -> None:
         self._text(self.content, title, font=self.heading).pack(fill="x")
@@ -330,7 +503,17 @@ class Desktop:
             self._selected_plan = plan.get("id")
             result = plan.get("result") or {}
             fields = {
-                "enabled": "服务启用", "endpoint": "Endpoint", "identity": "公开身份", "peers": "客户端名单",
+                "enabled": "服务启用",
+                "endpoint": "Endpoint",
+                "identity": "公开身份",
+                "peers": "客户端名单",
+                "action": "操作",
+                "revision": "配置修订",
+                "source_cidr": "放行来源",
+                "server_address": "服务端隧道地址",
+                "peer_address": "客户端隧道地址",
+                "wg0_exists": "WireGuard 接口",
+                "ipv4_forwarding": "IPv4 转发",
             }
             risk = plan.get("risk")
             lines = [
