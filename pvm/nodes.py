@@ -861,6 +861,67 @@ def import_lab01_workspace(
     return spec
 
 
+def _bump_revision(current: str) -> str:
+    match = re.search(r"([vr])(\d+)$", current)
+    if match:
+        prefix = current[: match.start(2)]
+        return f"{prefix}{int(match.group(2)) + 1}"
+    candidate = f"{current}-r2"
+    return candidate[:64]
+
+
+def update_node_spec(
+    workspace: Path,
+    node_id: str,
+    *,
+    endpoint: str | None = None,
+    ssh_user: str | None = None,
+    ssh_port: int | None = None,
+    provider: str | None = None,
+    region: str | None = None,
+    listen_port: int | None = None,
+    source_cidr: str | None = None,
+    ipv4_egress: bool | None = None,
+    host_key: str | None = None,
+    revision: str | None = None,
+) -> dict:
+    """Update an existing node specification in place, bumping revision on deployment changes."""
+    root = _private_directory(workspace)
+    _require(_token(node_id, r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}"), "Invalid node ID.")
+    node_dir = _private_directory(root / "nodes" / node_id)
+    spec_path = _safe_file(node_dir, "spec.json")
+    _require(spec_path.is_file(), f"Node '{node_id}' does not exist in workspace.")
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    validate_node_spec(spec)
+
+    updated = dict(spec)
+    updates = {
+        "endpoint": endpoint,
+        "ssh_user": ssh_user,
+        "ssh_port": ssh_port,
+        "provider": provider,
+        "region": region,
+        "listen_port": listen_port,
+        "source_cidr": source_cidr,
+        "ipv4_egress": ipv4_egress,
+        "host_key": host_key,
+    }
+    for key, value in updates.items():
+        if value is not None:
+            updated[key] = value
+
+    deployment_fields = ("endpoint", "ssh_user", "ssh_port", "host_key", "listen_port", "source_cidr", "ipv4_egress")
+    config_changed = any(updated[field] != spec[field] for field in deployment_fields)
+    if revision is not None:
+        updated["revision"] = revision
+    elif config_changed:
+        updated["revision"] = _bump_revision(spec["revision"])
+
+    validate_node_spec(updated)
+    _atomic_write(spec_path, canonical(updated) + b"\n")
+    return updated
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Manage generic multi-node WireGuard VPS infrastructure over native SSH.")
     parser.add_argument("--workspace", type=Path, required=True, help="Private multi-node workspace outside Git repo.")
@@ -916,6 +977,24 @@ def main(argv: list[str] | None = None) -> int:
     srv_cmd.add_argument("--port", type=int, default=0)
     srv_cmd.add_argument("--timeout", type=float, default=180.0)
     srv_cmd.add_argument("--max-requests", type=int, default=5)
+
+    upd_cmd = commands.add_parser("update", help="Update an existing node specification in place.")
+    upd_cmd.add_argument("node_id")
+    upd_cmd.add_argument("--endpoint", default=None)
+    upd_cmd.add_argument("--ssh-user", default=None)
+    upd_cmd.add_argument("--ssh-port", type=int, default=None)
+    upd_cmd.add_argument("--provider", default=None)
+    upd_cmd.add_argument("--region", default=None)
+    upd_cmd.add_argument("--listen-port", type=int, default=None)
+    upd_cmd.add_argument("--source-cidr", default=None)
+    upd_cmd.add_argument("--egress", action=argparse.BooleanOptionalAction, default=None)
+    upd_cmd.add_argument("--host-key", default=None)
+    upd_cmd.add_argument("--revision", default=None)
+
+    prb_cmd = commands.add_parser("probe", help="Run zero-network-impact isolated probe & speedtest.")
+    prb_cmd.add_argument("node_id")
+    prb_cmd.add_argument("--speed-test", action=argparse.BooleanOptionalAction, default=True)
+    prb_cmd.add_argument("--interface", dest="interface_name", default=None)
 
     args = parser.parse_args(argv)
     try:
@@ -1030,11 +1109,49 @@ def main(argv: list[str] | None = None) -> int:
                 pass
             finally:
                 server.shutdown()
-    except (NodeError, SshRunnerError) as error:
-        print(str(error), file=sys.stderr)
-        return 1
-    except (OSError, ValueError, sqlite3.Error):
-        print("Multi-node workspace or SSH runner could not be used.", file=sys.stderr)
+        elif args.command == "update":
+            updated = update_node_spec(
+                root,
+                args.node_id,
+                endpoint=args.endpoint,
+                ssh_user=args.ssh_user,
+                ssh_port=args.ssh_port,
+                provider=args.provider,
+                region=args.region,
+                listen_port=args.listen_port,
+                source_cidr=args.source_cidr,
+                ipv4_egress=args.egress,
+                host_key=args.host_key,
+                revision=args.revision,
+            )
+            print(
+                f"Node '{updated['node_id']}' updated "
+                f"({updated['endpoint']}:{updated['listen_port']}, revision {updated['revision']})."
+            )
+        elif args.command == "probe":
+            from .probe import probe_node, save_probe_result
+
+            spec = read_node_json(args.node_id, "spec.json")
+            validate_node_spec(spec)
+            client_key = _resolve_native(spec["client_key_ref"])
+            try:
+                result = probe_node(
+                    spec,
+                    client_key,
+                    speed_test=bool(args.speed_test),
+                    interface_name=args.interface_name,
+                )
+            finally:
+                del client_key
+            save_probe_result(node_dir(args.node_id), result)
+            print(json.dumps(result, ensure_ascii=False))
+            if not result.get("ok"):
+                return 1
+    except (NodeError, SshRunnerError, OSError, ValueError, sqlite3.Error) as error:
+        if type(error).__name__ in ("NodeError", "SshRunnerError", "ProbeError") or isinstance(error, (NodeError, SshRunnerError)):
+            print(str(error), file=sys.stderr)
+        else:
+            print("Multi-node workspace or SSH runner could not be used.", file=sys.stderr)
         return 1
     return 0
 

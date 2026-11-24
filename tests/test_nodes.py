@@ -433,3 +433,223 @@ def test_load_multi_node_workspace_and_onboarding_and_lab01_import(tmp_path: Pat
     assert len(desktop_snap["plans"]) == 1
     assert desktop_snap["plans"][0]["id"] == f"install-{plan['digest'][:8]}"
     assert desktop_snap["plans"][0]["result"]["state"] == "succeeded"
+
+
+def test_probe_module_isolated_execution_and_desktop_telemetry(node_spec: dict, tmp_path: Path, monkeypatch) -> None:
+    import http.server
+    import io
+    import threading
+    from pvm.probe import build_isolated_probe_config, load_probe_result, probe_node, save_probe_result
+
+    yaml_text = build_isolated_probe_config(
+        node_spec, SYNTHETIC_CLIENT_SECRET, port=17897, interface_name="eth0"
+    )
+    assert 'interface-name: "eth0"' in yaml_text
+    assert "mixed-port: 17897" in yaml_text
+    assert "type: wireguard" in yaml_text
+    assert "MATCH,Personal VPN" in yaml_text
+    assert "tun:" not in yaml_text
+
+    class FakeProxyHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_GET(self):  # noqa: N802
+            if self.path.endswith("/ip"):
+                body = b"198.51.100.77"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path.endswith("/204"):
+                self.send_response(204)
+                self.end_headers()
+            else:
+                body = b"x" * 131072
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeProxyHandler)
+    proxy_port = int(httpd.server_address[1])
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+
+    seen_dirs: list[Path] = []
+
+    class FakeProc:
+        def __init__(self, cmd, **_kwargs):
+            seen_dirs.append(Path(cmd[2]))
+            self.returncode = None
+            self.stdout = io.BytesIO(b"")
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    try:
+        monkeypatch.setattr("pvm.probe._free_loopback_port", lambda: proxy_port)
+        monkeypatch.setattr("pvm.probe._find_country_mmdb", lambda: None)
+        monkeypatch.setattr("pvm.probe.subprocess.Popen", FakeProc)
+        result = probe_node(
+            node_spec,
+            SYNTHETIC_CLIENT_SECRET,
+            speed_test=True,
+            mihomo_exe="/usr/bin/true",
+            ip_url="http://probe.invalid/ip",
+            latency_url="http://probe.invalid/204",
+            download_url="http://probe.invalid/down",
+            clock=lambda: NOW,
+        )
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    assert result["ok"] is True
+    assert result["egress_ip"] == "198.51.100.77"
+    assert isinstance(result["latency_ms"], int) and result["latency_ms"] >= 0
+    assert result["download_mbps"] is not None and result["download_mbps"] > 0
+    assert seen_dirs and not seen_dirs[0].exists()
+
+    ws = tmp_path / "ws"
+    ws.mkdir(mode=0o700)
+    node_dir = ws / "nodes" / "jp-tokyo-01"
+    node_dir.mkdir(parents=True, mode=0o700)
+    (node_dir / "spec.json").write_text(json.dumps(node_spec), encoding="utf-8")
+    save_probe_result(node_dir, result)
+    assert load_probe_result(node_dir) == result
+
+    snap = load_workspace(ws, device="win-host")
+    assert snap["nodes"][0]["egress_ip"] == "198.51.100.77"
+    assert snap["nodes"][0]["latency_ms"] == result["latency_ms"]
+    assert snap["nodes"][0]["download_mbps"] == result["download_mbps"]
+
+
+def test_update_node_spec_and_remote_agent_inplace_transition(node_spec: dict, tmp_path: Path, monkeypatch) -> None:
+    from pvm.nodes import update_node_spec
+
+    ws = tmp_path / "ws"
+    ws.mkdir(mode=0o700)
+    node_dir = ws / "nodes" / "jp-tokyo-01"
+    node_dir.mkdir(parents=True, mode=0o700)
+    (node_dir / "spec.json").write_text(json.dumps(node_spec), encoding="utf-8")
+
+    # Metadata-only change keeps current revision
+    meta_updated = update_node_spec(ws, "jp-tokyo-01", region="Osaka")
+    assert meta_updated["region"] == "Osaka"
+    assert meta_updated["revision"] == "jp-tokyo-01-v1"
+
+    # Deployment change bumps revision automatically and preserves secret_ref
+    net_updated = update_node_spec(ws, "jp-tokyo-01", endpoint="203.0.113.99", ipv4_egress=False)
+    assert net_updated["endpoint"] == "203.0.113.99"
+    assert net_updated["ipv4_egress"] is False
+    assert net_updated["revision"] == "jp-tokyo-01-v2"
+    assert net_updated["secret_ref"] == node_spec["secret_ref"]
+
+    # Verify remote_agent in-place transition & idempotency
+    data_dir = tmp_path / "var-lib"
+    etc_wg = tmp_path / "etc-wireguard"
+    etc_sys = tmp_path / "etc-systemd"
+    etc_sysctl = tmp_path / "etc-sysctl"
+    for d in (data_dir, etc_wg, etc_sys, etc_sysctl):
+        d.mkdir(mode=0o700)
+    (etc_sys / "wg-quick@wg0.service.d").mkdir(mode=0o755)
+    fwd = tmp_path / "ip_forward"
+    fwd.write_text("1\n", encoding="ascii")
+
+    monkeypatch.setattr(remote_agent, "DATA", data_dir)
+    monkeypatch.setattr(remote_agent, "OWNER", data_dir / "owned.json")
+    monkeypatch.setattr(remote_agent, "PENDING", data_dir / "pending.json")
+    monkeypatch.setattr(remote_agent, "WIREGUARD", etc_wg / "wg0.conf")
+    monkeypatch.setattr(remote_agent, "RULESET", etc_wg / "pvm-node.nft")
+    monkeypatch.setattr(remote_agent, "FIREWALL_UNIT", etc_sys / "pvm-node-firewall.service")
+    monkeypatch.setattr(remote_agent, "WG_DROP_IN", etc_sys / "wg-quick@wg0.service.d/20-pvm-node.conf")
+    monkeypatch.setattr(remote_agent, "SYSCTL_CONF", etc_sysctl / "99-pvm-node.conf")
+    monkeypatch.setattr(
+        remote_agent,
+        "FILES",
+        (remote_agent.RULESET, remote_agent.FIREWALL_UNIT, remote_agent.WG_DROP_IN, remote_agent.WIREGUARD),
+    )
+    monkeypatch.setattr(remote_agent, "ALL_FILES", (*remote_agent.FILES, remote_agent.SYSCTL_CONF))
+    monkeypatch.setattr(remote_agent, "FORWARDING", fwd)
+
+    old_cfg = {
+        "revision": "jp-tokyo-01-v1",
+        "listen_port": 51820,
+        "server_address": "10.203.219.1/24",
+        "peer_address": "10.203.219.2/32",
+        "source_cidr": "0.0.0.0/0",
+        "server_public_key": SERVER_PUB,
+        "peer_public_key": CLIENT_PUB,
+        "ipv4_egress": True,
+    }
+    new_cfg = {**old_cfg, "revision": "jp-tokyo-01-v2", "ipv4_egress": False}
+    events: list[tuple] = []
+
+    def fake_run(*args, stdin=None, timeout=20, codes=(0,)):
+        events.append(args)
+        if args[:2] == (remote_agent.WG, "pubkey"):
+            return SERVER_PUB + "\n"
+        if args == (remote_agent.SYSCTL, "-w", "net.ipv4.ip_forward=0"):
+            fwd.write_text("0\n", encoding="ascii")
+        return ""
+
+    monkeypatch.setattr(remote_agent, "run", fake_run)
+    monkeypatch.setattr(remote_agent, "stop_services", lambda: events.append(("stop_services",)))
+    monkeypatch.setattr(remote_agent, "runtime_is_current", lambda obs, cfg: True)
+    monkeypatch.setattr(
+        remote_agent,
+        "observe",
+        lambda node_id, listen_port=51820: {"node_id": node_id, "dedicated_table": "e" * 64},
+    )
+
+    priv_b64 = base64.b64encode(SYNTHETIC_SERVER_SECRET).decode("ascii")
+    initial_obs = {
+        "node_id": "jp-tokyo-01",
+        "egress_interface": "enp1s0",
+        "routes": [["default", "enp1s0", "203.0.113.1"], ["10.203.219.0/24", "wg0", ""]],
+        "managed_files_valid": True,
+        "dedicated_table": "e" * 64,
+        "owner": {"config": old_cfg, "egress_interface": "enp1s0", "plan_digest": "a" * 64, "table": "e" * 64},
+    }
+
+    # 1. Idempotent same-config call must NOT call stop_services
+    res_same = remote_agent.apply_install(
+        {
+            "action": "install",
+            "node_id": "jp-tokyo-01",
+            "plan_digest": "a" * 64,
+            "config": old_cfg,
+            "private_key": priv_b64,
+        },
+        initial_obs,
+    )
+    assert res_same == "applied"
+    assert ("stop_services",) not in events
+
+    # 2. Different revision triggers clean in-place transition & resets ip_forward=0
+    res_update = remote_agent.apply_install(
+        {
+            "action": "install",
+            "node_id": "jp-tokyo-01",
+            "plan_digest": "b" * 64,
+            "config": new_cfg,
+            "private_key": priv_b64,
+        },
+        initial_obs,
+    )
+    assert res_update == "applied"
+    assert ("stop_services",) in events
+    assert fwd.read_text(encoding="ascii").strip() == "0"
+    assert not remote_agent.PENDING.exists()
+    assert not remote_agent.SYSCTL_CONF.exists()
+    owner_saved = json.loads(remote_agent.OWNER.read_text(encoding="utf-8"))
+    assert owner_saved["config"] == new_cfg
+    assert owner_saved["plan_digest"] == "b" * 64
+

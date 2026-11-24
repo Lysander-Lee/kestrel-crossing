@@ -527,6 +527,7 @@ def apply_install(request: dict, observation: dict):
     key_bytes(private_key)
     ensure_routes(desired, observation)
 
+    transitioning = False
     if observation["owner"] is not None:
         if (
             not observation["managed_files_valid"]
@@ -534,16 +535,21 @@ def apply_install(request: dict, observation: dict):
             or not runtime_is_current(observation, observation["owner"]["config"])
         ):
             raise Blocked("The managed node installation is drifted or inactive.")
-        if observation["owner"]["config"] != desired:
-            raise Blocked("A different revision is already applied. Uninstall first or plan a transition.")
         verify_key(desired, private_key)
-        return "applied"
-
-    ensure_fresh(observation)
-    write_pending(request, observation)
-    if not observation["wireguard_tools"]:
-        install_package()
+        if observation["owner"]["config"] == desired:
+            return "applied"
+        transitioning = True
+        write_pending(request, observation)
+        stop_services()
+        for path in reversed(ALL_FILES):
+            erase(path)
         run(SYSTEMCTL, "daemon-reload")
+    else:
+        ensure_fresh(observation)
+        write_pending(request, observation)
+        if not observation["wireguard_tools"]:
+            install_package()
+            run(SYSTEMCTL, "daemon-reload")
 
     written = []
     started = False
@@ -569,6 +575,8 @@ def apply_install(request: dict, observation: dict):
         run(NFT, "--check", "-f", str(RULESET))
         if desired["ipv4_egress"]:
             run(SYSCTL, "-w", "net.ipv4.ip_forward=1")
+        elif FORWARDING.read_text(encoding="ascii").strip() != "0":
+            run(SYSCTL, "-w", "net.ipv4.ip_forward=0")
         run(SYSTEMCTL, "daemon-reload")
         started = True
         run(SYSTEMCTL, "enable", "--now", WG_SERVICE, timeout=40)
@@ -581,6 +589,8 @@ def apply_install(request: dict, observation: dict):
             run(SYSCTL, "-w", "net.ipv4.ip_forward=0")
         if written:
             run(SYSTEMCTL, "daemon-reload")
+        if transitioning:
+            raise Blocked("In-place update failed; pending operation preserved for reconciliation.") from None
         erase(PENDING)
         return "rolled_back"
 

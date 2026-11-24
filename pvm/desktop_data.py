@@ -324,14 +324,30 @@ def _load_multi_node_workspace(path: Path, *, device: str) -> dict:
 
         owner_cfg = (guest.get("owner") or {}).get("config") if isinstance(guest.get("owner"), dict) else {}
         listen_port = guest.get("wg0_listen_port") or spec.get("listen_port", 51820)
-        nodes.append({
+        probe_data = None
+        probe_path = node_dir / "probe.json"
+        if probe_path.is_file() and not probe_path.is_symlink():
+            try:
+                loaded_probe = json.loads(probe_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_probe, dict):
+                    probe_data = loaded_probe
+            except (OSError, ValueError):
+                pass
+        node_entry = {
             "resource": node_id,
             "provider": str(spec.get("provider") or "manual"),
             "region": str(spec.get("region") or ""),
             "endpoint": f"{spec['endpoint']}:{listen_port}",
             "status": _derive_live_node_status(guest, observation is not None),
             "revision": (owner_cfg or {}).get("revision") or spec.get("revision") or "",
-        })
+        }
+        if probe_data is not None:
+            node_entry["probe_ok"] = bool(probe_data.get("ok"))
+            node_entry["latency_ms"] = probe_data.get("latency_ms")
+            node_entry["download_mbps"] = probe_data.get("download_mbps")
+            node_entry["egress_ip"] = probe_data.get("egress_ip")
+            node_entry["probed_at"] = probe_data.get("probed_at")
+        nodes.append(node_entry)
 
         for plan_file in sorted(node_dir.glob("plan-*.json")):
             if plan_file.is_symlink() or not plan_file.is_file():

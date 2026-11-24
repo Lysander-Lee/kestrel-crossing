@@ -80,9 +80,13 @@ py -3.12 -B -m pvm.nodes --workspace $multiWs apply jp-tokyo-01 <PLAN_SHA256> --
 # 导出多节点独立 Clash 配置，或启动仅限 127.0.0.1 带随机令牌的临时订阅服务
 py -3.12 -B -m pvm.nodes --workspace $multiWs export-clash
 py -3.12 -B -m pvm.nodes --workspace $multiWs serve-clash
+
+# 原地更新节点 IP/策略（自动递增修订号）或零影响隔离测速
+py -3.12 -B -m pvm.nodes --workspace $multiWs update jp-tokyo-01 --endpoint 203.0.113.99
+py -3.12 -B -m pvm.nodes --workspace $multiWs probe jp-tokyo-01
 ```
 
-使用 `py -3.12 -B -m pvm.desktop --workspace $multiWs` 打开多节点工作区后，也可直接在工具栏点击「新增节点」或「导出 Clash 配置」。
+使用 `py -3.12 -B -m pvm.desktop --workspace $multiWs` 打开多节点工作区后，也可直接在工具栏及节点页点击「新增节点」「编辑节点」「隔离测速」「本机订阅」或「导出 Clash 配置」。
 
 ## 本地验证
 
