@@ -1166,7 +1166,7 @@
                     <div class="text-[13px] font-semibold truncate">Kestrel Crossing</div>
                     <div class="text-[11.5px] flex items-center gap-1.5" style="color: var(--muted-foreground);">
                       <span data-i18n="settings.updates.currentVersion">当前版本</span>
-                      <span id="s-current-version" class="mono font-semibold px-1.5 py-0.5 rounded text-[11px]" style="background: var(--badge-bg); color: var(--foreground);">v0.1.0</span>
+                      <span id="s-current-version" class="mono font-semibold px-1.5 py-0.5 rounded text-[11px]" style="background: var(--badge-bg); color: var(--foreground);">v0.1.1</span>
                     </div>
                   </div>
                 </div>
@@ -1325,7 +1325,7 @@
         language: 'zh-CN',
         autoCheckUpdates: true,
         updateRepo: 'Lysander-Lee/kestrel-crossing',
-        appVersion: '0.1.0'
+        appVersion: '0.1.1'
       },
       nodes: [],
       devices: [],
@@ -2397,7 +2397,14 @@
       }
     }
 
-    function launchClientProtocol(deepLink) {
+    async function launchClientProtocol(deepLink) {
+      if (state.apiMode) {
+        await apiJson('/api/v1/subscription/launch', {
+          method: 'POST',
+          body: JSON.stringify({ uri: deepLink })
+        });
+        return;
+      }
       try {
         window.location.assign(deepLink);
       } catch (_err) {
@@ -2470,7 +2477,7 @@
         }
         const subUrl = buildSubscriptionUrl(clientKey);
         const deepLink = (state.subClientLinks && state.subClientLinks[clientKey]) || cfg.scheme(subUrl);
-        launchClientProtocol(deepLink);
+        await launchClientProtocol(deepLink);
         appendLog('INFO', 'launcher', '已调用系统协议拉起 ' + cfg.label + '（' + scopeText + ' · ' + targetNodes.length + ' 节点 · ' + deepLink.split('?')[0].split('/')[0] + '//...），后台 127.0.0.1 临时订阅就绪 ' + state.subCountdown + 's 等待客户端拉取');
         showToast('正在拉起 ' + cfg.label + ' 自动导入（' + scopeText + '）...', 'accent');
         if (state.apiMode) {
@@ -2485,8 +2492,8 @@
                 state.subOpen = true;
                 document.getElementById('sub-banner').classList.remove('hidden');
                 updateSubBannerText();
-                showToast('未检测到 ' + cfg.label + ' 拉取，已展开本机链接方便手动导入', 'warn');
-                appendLog('WARN', 'launcher', '3.5 秒内未收到 ' + cfg.label + ' 回源请求，已自动展开订阅链接降级入口');
+                showToast('未检测到 ' + cfg.label + ' 拉取；若客户端报 502，请关闭代理后导入或直接下载 .yaml', 'warn');
+                appendLog('WARN', 'launcher', '3.5 秒内未收到 ' + cfg.label + ' 回源请求：若客户端启用了全局/TUN 代理访问 127.0.0.1 可能返回 502，可取消勾选代理后导入或直接「下载本地配置 (.yaml)」');
               }
             } catch (_err) {
               // ignore polling error
@@ -2643,7 +2650,7 @@
         toggleBtn.classList.toggle('on', on);
         toggleBtn.setAttribute('aria-checked', on ? 'true' : 'false');
       }
-      const verText = 'v' + (state.settings.appVersion || '0.1.0');
+      const verText = 'v' + (state.settings.appVersion || '0.1.1');
       const curVerEl = document.getElementById('s-current-version');
       if (curVerEl) curVerEl.textContent = verText;
     }
@@ -2760,7 +2767,7 @@
       }
       if (!res.has_update) {
         box.innerHTML = '<div class="flex items-center justify-between gap-3">' +
-          '<div class="flex items-center gap-2 text-[12px] font-medium" style="color: var(--ok);">' + ICONS.check + '<span>' + escapeHtml(t('settings.updates.statusUpToDate')) + ' (v' + escapeHtml(res.latest_version || state.settings.appVersion || '0.1.0') + ')</span></div>' +
+          '<div class="flex items-center gap-2 text-[12px] font-medium" style="color: var(--ok);">' + ICONS.check + '<span>' + escapeHtml(t('settings.updates.statusUpToDate')) + ' (v' + escapeHtml(res.latest_version || state.settings.appVersion || '0.1.1') + ')</span></div>' +
           '<button type="button" onclick="openUpdateReleasePage()" class="btn-spring shrink-0 px-3 py-1 rounded-lg border text-[11.5px] font-medium" style="background: var(--card); border-color: var(--border);">' + escapeHtml(t('settings.updates.openRelease')) + '</button>' +
         '</div>';
         return;
@@ -2821,8 +2828,8 @@
           res = {
             ok: true,
             status: 'up_to_date',
-            current_version: state.settings.appVersion || '0.1.0',
-            latest_version: state.settings.appVersion || '0.1.0',
+            current_version: state.settings.appVersion || '0.1.1',
+            latest_version: state.settings.appVersion || '0.1.1',
             has_update: false,
             repo: repo || 'Lysander-Lee/kestrel-crossing',
             release_url: 'https://github.com/' + (repo || 'Lysander-Lee/kestrel-crossing') + '/releases',
@@ -2834,7 +2841,7 @@
         if (!silent) {
           if (res.has_update) showToast(t('toast.updateAvailable', { version: res.latest_version }), 'accent');
           else if (res.status === 'no_release') showToast(t('toast.noRelease'), 'warn');
-          else showToast(t('toast.upToDate', { version: res.latest_version || state.settings.appVersion || '0.1.0' }), 'ok');
+          else showToast(t('toast.upToDate', { version: res.latest_version || state.settings.appVersion || '0.1.1' }), 'ok');
         } else if (res.has_update) {
           appendLog('INFO', 'updater', t('toast.updateAvailable', { version: res.latest_version }));
           showToast(t('toast.updateAvailable', { version: res.latest_version }), 'accent');

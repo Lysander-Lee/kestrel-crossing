@@ -301,6 +301,56 @@ pub fn open_external_url(raw_url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Opens a whitelisted VPN client deep-link URI directly via the OS shell
+/// so WebView URL normalization does not rewrite `scheme://host?query` into `scheme://host/?query`.
+pub fn open_client_protocol_uri(raw_uri: &str) -> Result<(), String> {
+    let trimmed = raw_uri.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+        return Err("客户端拉起链接格式无效。".to_string());
+    }
+    const ALLOWED_SCHEMES: &[&str] = &["clash://", "flclash://", "clashmi://", "sing-box://"];
+    if !ALLOWED_SCHEMES.iter().any(|scheme| trimmed.starts_with(scheme)) {
+        return Err("仅允许拉起受支持的客户端协议链接。".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+        let uri: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                uri.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (rc as isize) <= 32 {
+            return Err(format!("系统未找到对应的客户端协议处理器（错误码：{}）。", rc as isize));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("拉起客户端失败：{e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("拉起客户端失败：{e}"))?;
+    }
+    Ok(())
+}
+
 pub fn open_downloaded_installer(raw_path: &str) -> Result<(), String> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
@@ -415,5 +465,15 @@ mod tests {
         let _ = std::fs::remove_file(&outside);
 
         assert!(open_downloaded_installer("").is_err());
+    }
+
+    #[test]
+    fn open_client_protocol_uri_rejects_disallowed_schemes() {
+        assert!(open_client_protocol_uri("").is_err());
+        assert!(open_client_protocol_uri("   ").is_err());
+        assert!(open_client_protocol_uri("https://example.com").is_err());
+        assert!(open_client_protocol_uri("file:///C:/Windows/notepad.exe").is_err());
+        assert!(open_client_protocol_uri("clash://install-config?url=http://127.0.0.1\n&name=bad").is_err());
+        assert!(open_client_protocol_uri("clash://install-config?url=http://127.0.0.1\r&name=bad").is_err());
     }
 }

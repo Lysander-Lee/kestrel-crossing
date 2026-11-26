@@ -1,3 +1,10 @@
+## v0.1.1
+
+### Fixes & Improvements
+- **Reliable Client Deep-Link Import**: Replaced WebView navigation for `clash://`, `flclash://`, `clashmi://`, and `sing-box://` links with a native OS shell launch (`ShellExecuteW` on Windows), preventing URL path rewriting (`clash://install-config/?...`) that caused Clash Verge Rev to launch without importing.
+- **Subscription Feedback & Headers**: Added `served_count` reporting and Clash-compatible `Content-Disposition` / `profile-update-interval` headers to the local temporary subscription endpoint.
+- **502 Proxy Guidance**: Improved the 3.5s fallback message to surface local-loopback `502 Bad Gateway` causes and direct `.yaml` export guidance.
+
 ## v0.1.0
 
 ### Highlights

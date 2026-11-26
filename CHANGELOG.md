@@ -2,6 +2,13 @@
 
 All notable changes to **Kestrel Crossing** will be documented in this file.
 
+## [0.1.1] - 2026-11-26
+
+### Fixed
+- Launched client deep-link URIs (`clash://`, `flclash://`, `clashmi://`, `sing-box://`) directly from Rust using Windows `ShellExecuteW` so WebView2 URL normalization no longer inserts `/` before `?` and breaks Clash Verge auto-import.
+- Added `served_count` tracking and standard YAML subscription headers (`Content-Disposition`, `profile-update-interval`) to the local temporary subscription server for accurate import status feedback.
+- Added actionable fallback guidance when local `127.0.0.1` subscription fetches hit proxy `502 Bad Gateway` errors.
+
 ## [0.1.0] - 2026-11-26
 
 ### Added

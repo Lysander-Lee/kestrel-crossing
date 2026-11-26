@@ -24,6 +24,7 @@ struct ActiveSubState {
     strategy: String,
     expires_at: u64,
     remaining_hits: u32,
+    served_count: u32,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -59,6 +60,7 @@ impl SubscriptionManager {
             "strategy": st.strategy,
             "remaining_seconds": rem_secs,
             "remaining_hits": st.remaining_hits,
+            "served_count": st.served_count,
         })
     }
 
@@ -66,6 +68,7 @@ impl SubscriptionManager {
         let mut st = self.inner.lock().expect("sub lock");
         st.active = false;
         st.remaining_hits = 0;
+        st.served_count = 0;
         if let Some(tx) = st.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -106,6 +109,7 @@ impl SubscriptionManager {
             st.strategy = strategy;
             st.expires_at = expires_at;
             st.remaining_hits = 6;
+            st.served_count = 0;
             st.shutdown_tx = Some(tx);
         }
 
@@ -133,6 +137,7 @@ impl SubscriptionManager {
                                     let mut st = state_ref.lock().expect("sub lock");
                                     if st.active && unix_now() < st.expires_at && st.remaining_hits > 0 {
                                         st.remaining_hits -= 1;
+                                        st.served_count += 1;
                                         if st.remaining_hits == 0 {
                                             st.active = false;
                                         }
@@ -145,7 +150,7 @@ impl SubscriptionManager {
                                 if allow {
                                     let body = yaml_ref.as_bytes();
                                     let resp = format!(
-                                        "HTTP/1.1 200 OK\r\nContent-Type: text/yaml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/yaml; charset=utf-8\r\nContent-Disposition: attachment; filename=\"Personal VPN Manager.yaml\"\r\nprofile-update-interval: 24\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                         body.len()
                                     );
                                     let _ = stream.write_all(resp.as_bytes()).await;

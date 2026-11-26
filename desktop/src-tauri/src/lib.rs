@@ -650,6 +650,11 @@ async fn api_dispatch(
             state.append_log("INFO", "mihomo", "本机临时订阅已关闭");
             Ok(json!({ "ok": true, "subscription": sub, "workspace": state.snapshot()? }))
         }
+        ("POST", "/api/v1/subscription/launch") => {
+            let uri = body_val.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+            updater::open_client_protocol_uri(uri)?;
+            Ok(json!({ "ok": true }))
+        }
         _ => {
             if m == "POST" && route.starts_with("/api/v1/nodes/") && route.ends_with("/observe") {
                 let raw_id = &route["/api/v1/nodes/".len()..route.len() - "/observe".len()];
@@ -766,6 +771,7 @@ mod tests {
 
         let sub = SubscriptionManager::new();
         assert_eq!(sub.status()["active"].as_bool(), Some(false));
+        assert_eq!(sub.status()["served_count"].as_u64(), Some(0));
         let _ = std::fs::remove_dir_all(&ws);
     }
 

@@ -1,6 +1,6 @@
 [package]
 name = "pvm-desktop"
-version = "0.1.0"
+version = "0.1.1"
 description = "Kestrel Crossing cross-platform desktop application"
 edition = "2021"
 
@@ -27,7 +27,7 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = { version = "1", features = ["derive"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.dev]
 debug = 0
