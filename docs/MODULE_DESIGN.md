@@ -25,3 +25,9 @@ flowchart TD
 | 基础设施 | SQLAlchemy 仓储、Terraform/云 API、Ansible/SSH、WireGuard、DNS、系统密钥存储与文件锁 |
 
 Python 目录建议为 `cli/`、`application/`、`domain/`、`ports/`、`adapters/`。依赖方向由 M1 静态依赖测试约束。CLI 建议提供 `status`、`plan`、`approve`、`execute`、`resume`、`migrate`、`backup` 和 `restore`，命令名在 M1 契约评审锁定。
+## Tauri 2 桌面工程模块映射（ADR-009）
+
+`desktop/` 工程按相同的无环依赖原则划分前后端模块，与 `pvm/` 保持契约同构：
+
+- `desktop/src/`（前端展示与交互层）：`types/`（强类型契约与六态模型）、`api/`（Tauri `invoke` / 本地 HTTP 双传输适配器）、`styles/`（`tokens.css` 单一事实源）、`components/`（仅消费只读状态快照与动作回调的统一面板组件）。
+- `desktop/src-tauri/src/`（Rust 控制面与系统适配层）：`journal.rs`（SQLite `attempts`/`approvals` 单写账本与 `reconcile_pending` 对账）、`lib.rs` / `main.rs`（Tauri 2 Command 注册与生命周期组合根），后续迭代接入 `russh`、系统密钥库与异步测速器。

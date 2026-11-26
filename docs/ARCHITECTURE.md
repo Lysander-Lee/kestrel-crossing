@@ -43,3 +43,10 @@ DB 事务提交计划和执行意图。外部操作随后执行，执行器依�
 | 风险、证据缺口与实施顺序 | [风险登记](RISK_REGISTER.md) · [实施计划](IMPLEMENTATION_PLAN.md) |
 
 M0 技术签收依据独立复核及本地证据。协议性能、跨平台工具链、云 API 行为和故障恢复需要后续验证。进入 M1 还需用户明确授权。[M0 签收记录](M0_REVIEW.md)
+## 桌面化演进与双端共存边界（ADR-009）
+
+按照 [ADR-009](adr/ADR-009-desktop-architecture.md)，系统在演进期维持清晰的新旧边界：
+
+- `desktop/`：**跨平台桌面主工程**，其中 `desktop/src/` 为 React 19 + TypeScript 前端，`desktop/src-tauri/` 为 Tauri 2 Rust 控制面（IPC Command 与异步 Event 流推送，继续读写同构工作区 `nodes-attempts.sqlite3` 与节点状态）。
+- `pvm/`：**既有 Python 基线实现**，在功能完全对齐前保持只读对照与本地 HTTP 开发后端角色（Vite 开发服务器可通过 `/api/v1` 代理直连联调）。
+- **核心一致性边界不变**：无论经由 Python 还是 Rust 控制面触发，均严格遵守“期望修订与远端观察分离 -> 纯差异不可变计划 -> 摘要绑定审批 -> 单权威写入 -> 未知结果暂停与只读复采解锁”的 ADR-005 闭环。

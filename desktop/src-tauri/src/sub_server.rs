@@ -1,0 +1,165 @@
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Default)]
+struct ActiveSubState {
+    active: bool,
+    url: String,
+    token: String,
+    port: u16,
+    scope: String,
+    strategy: String,
+    expires_at: u64,
+    remaining_hits: u32,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+}
+
+#[derive(Clone, Default)]
+pub struct SubscriptionManager {
+    inner: Arc<Mutex<ActiveSubState>>,
+}
+
+impl SubscriptionManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn status(&self) -> Value {
+        let mut st = self.inner.lock().expect("sub lock");
+        let now = unix_now();
+        if st.active && (now >= st.expires_at || st.remaining_hits == 0) {
+            st.active = false;
+            if let Some(tx) = st.shutdown_tx.take() {
+                let _ = tx.send(());
+            }
+        }
+        let rem_secs = if st.active {
+            st.expires_at.saturating_sub(now)
+        } else {
+            0
+        };
+        json!({
+            "active": st.active,
+            "url": if st.active { st.url.as_str() } else { "" },
+            "port": st.port,
+            "scope": st.scope,
+            "strategy": st.strategy,
+            "remaining_seconds": rem_secs,
+            "remaining_hits": st.remaining_hits,
+        })
+    }
+
+    pub fn stop(&self) -> Value {
+        let mut st = self.inner.lock().expect("sub lock");
+        st.active = false;
+        st.remaining_hits = 0;
+        if let Some(tx) = st.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        drop(st);
+        self.status()
+    }
+
+    pub async fn start(
+        &self,
+        yaml_content: String,
+        preferred_port: u16,
+        ttl_seconds: u64,
+        scope: String,
+        strategy: String,
+    ) -> Result<Value, String> {
+        let _ = self.stop();
+
+        let bind_port = if preferred_port >= 1024 { preferred_port } else { 0 };
+        let listener = match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], bind_port))).await {
+            Ok(l) => l,
+            Err(_) => TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .await
+                .map_err(|e| format!("无法绑定本地临时订阅端口：{e}"))?,
+        };
+        let actual_port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let token = Uuid::new_v4().simple().to_string();
+        let url = format!("http://127.0.0.1:{actual_port}/sub?token={token}");
+        let expires_at = unix_now() + ttl_seconds.clamp(30, 3600);
+        let (tx, mut rx) = oneshot::channel::<()>();
+
+        {
+            let mut st = self.inner.lock().expect("sub lock");
+            st.active = true;
+            st.url = url;
+            st.token = token.clone();
+            st.port = actual_port;
+            st.scope = scope;
+            st.strategy = strategy;
+            st.expires_at = expires_at;
+            st.remaining_hits = 6;
+            st.shutdown_tx = Some(tx);
+        }
+
+        let shared = Arc::clone(&self.inner);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut rx => break,
+                    accept_res = listener.accept() => {
+                        let Ok((mut stream, _)) = accept_res else { break };
+                        let yaml_ref = yaml_content.clone();
+                        let token_ref = token.clone();
+                        let state_ref = Arc::clone(&shared);
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 2048];
+                            let n = stream.read(&mut buf).await.unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let first_line = req.lines().next().unwrap_or("");
+                            let target = first_line.split_whitespace().nth(1).unwrap_or("");
+                            let expected_prefix = format!("/sub?token={token_ref}");
+                            let authorized = target == expected_prefix || target.starts_with(&format!("{expected_prefix}&"));
+
+                            if authorized {
+                                let allow = {
+                                    let mut st = state_ref.lock().expect("sub lock");
+                                    if st.active && unix_now() < st.expires_at && st.remaining_hits > 0 {
+                                        st.remaining_hits -= 1;
+                                        if st.remaining_hits == 0 {
+                                            st.active = false;
+                                        }
+                                        true
+                                    } else {
+                                        st.active = false;
+                                        false
+                                    }
+                                };
+                                if allow {
+                                    let body = yaml_ref.as_bytes();
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/yaml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        body.len()
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes()).await;
+                                    let _ = stream.write_all(body).await;
+                                    return;
+                                }
+                            }
+                            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found").await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(self.status())
+    }
+}

@@ -44,3 +44,12 @@ Windows 作为管理端与 Ansible 的控制端约束有冲突。上游不支持
 | 筑波大学项目方 SoftEther 试验 | 原生 SoftEther 协议在 2012 年实验中达到约 980 Mbps | 旧版、单实验环境，自有协议测量不能代表计划用于 iOS 的兼容路径。[原始实验](https://www.softether.org/features/1._Ultimate_Powerful_VPN_Connectivity) |
 
 暂无覆盖四者且同时控制硬件、DCO、客户端、CPU/内存和恢复条件的数据。项目当前不对资源开销、吞吐、延迟或断线恢复排序。因首发需求集中在独立身份、Windows/iOS 连接和低运维负担，推荐 WireGuard。strongSwan 保留为原生客户端与证书场景候选，OpenVPN DCO 保留为互操作候选，SoftEther 在明确多协议价值并核实稳定版兼容路径后再推进。候选入选由 [测试计划](TEST_PLAN.md) 的同条件实验和 [ADR-003](adr/ADR-003-vpn-backend.md) 评审决定。
+## 桌面应用与控制面演进（ADR-009）
+
+依据项目负责人授权的 [ADR-009](adr/ADR-009-desktop-architecture.md)，桌面端产品形态向跨平台原生桌面应用演进，保留现有 `pvm/` Python 基线用于对等验证：
+
+| 层级 | 选型与说明 |
+|---|---|
+| 桌面壳与控制面 | **Tauri 2 + Rust（Tokio）**：原生系统托盘、自动更新与跨平台安装包（Windows/macOS/Linux），内置 `rusqlite`（SQLite 单写账本）、原生 DPAPI / Keychain / Secret Service、`age` 与 `zeroize`，以及纯 Rust `russh` 异步运维适配器 |
+| 前端界面工程 | **React 19 + TypeScript + Vite + Tailwind CSS v4**：基于 `tokens.css` 单一 CSS 变量源实现 Apple Liquid Glass 视觉体系，配合 `lucide-react` 线框图标与无样式可访问原语；不引入与 Token 冲突的重型组件库 |
+| 远端收敛 Agent | 保持零外部运行时依赖，继承已验证的 `sing-box` / WireGuard + `nftables`（计数器归零）原子部署与回滚机制 |

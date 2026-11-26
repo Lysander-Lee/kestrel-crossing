@@ -1,0 +1,188 @@
+# Build Windows and macOS Tauri installers on tag push (v*) or manual workflow_dispatch
+# and publish a GitHub Release with .sha256 verification sidecars.
+#
+# Before pushing a tag:
+#   1. Bump version in:
+#      - desktop/package.json
+#      - desktop/src-tauri/Cargo.toml
+#      - desktop/src-tauri/tauri.conf.json
+#   2. Add headings for the new version in CHANGELOG.md and RELEASE_NOTES.md
+#   3. git tag vX.Y.Z && git push origin vX.Y.Z
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify-version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify version consistency across manifests and release notes
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg_ver=$(node -p "require('./desktop/package.json').version")
+          conf_ver=$(node -p "require('./desktop/src-tauri/tauri.conf.json').version")
+          cargo_ver=$(grep -E '^version\s*=\s*"' desktop/src-tauri/Cargo.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+
+          echo "package.json=$pkg_ver tauri.conf.json=$conf_ver Cargo.toml=$cargo_ver"
+          if [[ "$pkg_ver" != "$conf_ver" || "$pkg_ver" != "$cargo_ver" ]]; then
+            echo "Version mismatch across manifests!" >&2
+            exit 1
+          fi
+
+          for f in CHANGELOG.md RELEASE_NOTES.md; do
+            if ! grep -Eq "^#{1,3}[[:space:]]+(\[?v?${pkg_ver}\]?)([[:space:]]|$)" "$f"; then
+              echo "Missing heading for version $pkg_ver in $f" >&2
+              exit 1
+            fi
+          done
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            tag_ver="${GITHUB_REF_NAME#v}"
+            if [[ "$tag_ver" != "$pkg_ver" ]]; then
+              echo "Git tag $GITHUB_REF_NAME does not match manifest version $pkg_ver" >&2
+              exit 1
+            fi
+            release_tag="$GITHUB_REF_NAME"
+          else
+            release_tag="v$pkg_ver"
+          fi
+
+          echo "version=$pkg_ver" >> "$GITHUB_OUTPUT"
+          echo "tag=$release_tag" >> "$GITHUB_OUTPUT"
+
+  build-release:
+    needs: verify-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target-label: windows
+          - os: macos-latest
+            target-label: macos
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            desktop/src-tauri/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('desktop/src-tauri/Cargo.lock') }}
+
+      - name: Install frontend dependencies & verify
+        working-directory: desktop
+        run: |
+          npm ci
+          npm run typecheck
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Build Tauri application bundle
+        working-directory: desktop
+        run: npx tauri build
+
+      - name: Collect installers and generate SHA-256 sidecars
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          $bundleDir = "desktop/src-tauri/target/release/bundle"
+          $candidates = Get-ChildItem -Path $bundleDir -Recurse -File | Where-Object {
+            $_.Extension -in @(".exe", ".msi", ".dmg") -and $_.Name -notmatch "updater"
+          }
+          if (-not $candidates) {
+            throw "No built installers found under $bundleDir"
+          }
+          foreach ($file in $candidates) {
+            $dest = Join-Path "release-assets" $file.Name
+            Copy-Item $file.FullName $dest -Force
+            $hash = (Get-FileHash -Path $dest -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($file.Name)" | Out-File -FilePath "$dest.sha256" -Encoding ascii -NoNewline
+            Write-Host "Prepared $($file.Name) ($($file.Length) bytes) sha256=$hash"
+          }
+
+      - name: Upload built release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kestrel-crossing-installers-${{ matrix.target-label }}
+          path: release-assets/*
+
+  publish-release:
+    needs: [verify-version, build-release]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: downloaded-assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: ${{ needs.verify-version.outputs.tag }}
+          name: Kestrel Crossing ${{ needs.verify-version.outputs.tag }}
+          body_path: RELEASE_NOTES.md
+          generate_release_notes: false
+          files: downloaded-assets/*
+          overwrite_files: true
+
+      - name: Verify published release assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $repo = "${{ github.repository }}"
+          $tag = "${{ needs.verify-version.outputs.tag }}"
+          $names = gh api "repos/$repo/releases/tags/$tag" --jq ".assets[].name"
+          $list = @($names | Where-Object { $_ -and $_.Trim() })
+          Write-Host "Published assets on ${repo}@${tag}:`n$($list -join "`n")"
+          $installers = @($list | Where-Object { $_ -match '\.(exe|msi|dmg|AppImage|deb)$' })
+          if (-not $installers.Count) {
+            throw "No installer asset found on release ${repo}@${tag}"
+          }
+          foreach ($inst in $installers) {
+            $sha = "$inst.sha256"
+            if ($sha -notin $list) {
+              throw "Missing SHA-256 sidecar asset: $sha"
+            }
+          }
+          Write-Host "OK: verified $($installers.Count) installer(s) with matching .sha256 sidecars."
