@@ -40,7 +40,7 @@ APT = "/usr/bin/apt-get"
 SS = "/usr/bin/ss"
 OPENSSL = "/usr/bin/openssl"
 SINGBOX_BIN_CANDIDATES = ("/usr/local/bin/sing-box", "/usr/bin/sing-box")
-SINGBOX_PINNED_VERSION = "1.11.4"
+SINGBOX_PINNED_VERSION = "1.14.5"
 
 SERVICE_NAME = "pvm-singbox.service"
 FIREWALL_SERVICE = "pvm-singbox-firewall.service"
@@ -635,24 +635,38 @@ def _apt_install(*packages: str) -> None:
     )
 
 
+def _version_tuple(ver: str | None) -> tuple[int, ...]:
+    if not ver:
+        return ()
+    parts: list[int] = []
+    for seg in ver.strip().lstrip("v").split("."):
+        m = re.match(r"^(\d+)", seg)
+        if not m:
+            break
+        parts.append(int(m.group(1)))
+    return tuple(parts)
+
+
 def ensure_singbox_installed(observation: dict, *, need_openssl: bool) -> str:
     if need_openssl and not observation.get("openssl"):
         _apt_install("openssl")
         if not package_version("openssl"):
             raise Blocked("openssl installation could not be verified.")
 
+    target_ver = _version_tuple(SINGBOX_PINNED_VERSION)
     sb_bin = observation.get("singbox_bin") or find_singbox_binary()
-    if sb_bin and singbox_version(sb_bin):
+    if sb_bin and _version_tuple(singbox_version(sb_bin)) >= target_ver:
         return sb_bin
 
-    # Try OS apt repository first if sing-box package exists, then official tarball release
-    try:
-        _apt_install("sing-box")
-    except NativeFailure:
-        pass
-    sb_bin = find_singbox_binary()
-    if sb_bin and singbox_version(sb_bin):
-        return sb_bin
+    # Try OS apt repository if no binary exists yet, then fall back to official tarball if outdated
+    if not sb_bin:
+        try:
+            _apt_install("sing-box")
+        except NativeFailure:
+            pass
+        sb_bin = find_singbox_binary()
+        if sb_bin and _version_tuple(singbox_version(sb_bin)) >= target_ver:
+            return sb_bin
 
     arch_raw = observation.get("architecture") or platform.machine()
     arch_map = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}

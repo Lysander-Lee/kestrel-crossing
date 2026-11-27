@@ -122,9 +122,19 @@ export interface AppSettings {
   appVersion: string;
 }
 
+export interface NodeShareUri {
+  id: string;
+  name: string;
+  protocol: string;
+  uri: string;
+}
+
 export interface SubscriptionStatus {
   active: boolean;
   url?: string;
+  lan_enabled?: boolean;
+  lan_url?: string;
+  shadowrocket_sub_uri?: string;
   remaining_seconds?: number;
   remaining_hits?: number;
   served_count?: number;

@@ -205,6 +205,75 @@ pub fn detect_physical_interface() -> Option<String> {
     detected
 }
 
+fn is_usable_lan_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_unspecified()
+        && !(ip.octets()[0] == 198 && (ip.octets()[1] == 18 || ip.octets()[1] == 19))
+}
+
+pub fn detect_lan_ipv4() -> Option<String> {
+    #[cfg(windows)]
+    {
+        if let Some(alias) = detect_physical_interface() {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let escaped = alias.replace('\'', "''");
+            let ps_script = format!(
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+                Get-NetIPAddress -InterfaceAlias '{escaped}' -AddressFamily IPv4 -ErrorAction SilentlyContinue | \
+                Select-Object -ExpandProperty IPAddress"
+            );
+            if let Ok(output) = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                if output.status.success() {
+                    let raw = String::from_utf8_lossy(&output.stdout);
+                    for line in raw.lines() {
+                        if let Ok(ip) = line.trim().parse::<std::net::Ipv4Addr>() {
+                            if is_usable_lan_ipv4(ip) {
+                                return Some(ip.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(iface) = detect_physical_interface() {
+            if let Ok(output) = Command::new("ipconfig").args(["getifaddr", &iface]).output() {
+                if output.status.success() {
+                    let raw = String::from_utf8_lossy(&output.stdout);
+                    if let Ok(ip) = raw.trim().parse::<std::net::Ipv4Addr>() {
+                        if is_usable_lan_ipv4(ip) {
+                            return Some(ip.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for target in ["223.5.5.5:80", "8.8.8.8:80"] {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(target).is_ok() {
+                if let Ok(std::net::SocketAddr::V4(addr)) = sock.local_addr() {
+                    let ip = *addr.ip();
+                    if is_usable_lan_ipv4(ip) {
+                        return Some(ip.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn find_mihomo_executable() -> Result<PathBuf, String> {
     let candidates: Vec<PathBuf> = if cfg!(windows) {
         let mut list = vec![PathBuf::from(r"C:\Program Files\Clash Verge\verge-mihomo.exe")];

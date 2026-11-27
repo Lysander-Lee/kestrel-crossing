@@ -613,16 +613,48 @@ async fn api_dispatch(
                 .get("ttl")
                 .and_then(|v| v.as_u64())
                 .unwrap_or_else(|| settings["subTtl"].as_u64().unwrap_or(180));
+            let allow_lan = body_val.get("lan").and_then(|v| v.as_bool()).unwrap_or(false);
             let port = settings["subPort"].as_u64().unwrap_or(54312) as u16;
             let store = LocalSecretStore::open_default()?;
             let yaml = render_clash_profile(&state.workspace, &store, Some(&group), Some(&strategy))?;
-            let sub = state.sub.start(yaml, port, ttl, group, strategy).await?;
+            let (uri_b64, node_uris) =
+                clash::render_base64_subscription(&state.workspace, &store, Some(&group))?;
+            let sub = state
+                .sub
+                .start(yaml, uri_b64, port, ttl, group, strategy, allow_lan)
+                .await?;
             let url = sub["url"].as_str().unwrap_or("");
+            let lan_url = sub["lan_url"].as_str().unwrap_or("");
+            let shadowrocket_sub_uri = sub["shadowrocket_sub_uri"].as_str().unwrap_or("");
             let links = build_client_links(url);
-            state.append_log("INFO", "mihomo", format!("本机临时订阅已启动：{url}"));
+            let port_num = sub["port"].as_u64().unwrap_or(0);
+            if allow_lan {
+                if lan_url.is_empty() {
+                    state.append_log(
+                        "WARN",
+                        "mihomo",
+                        format!("局域网订阅端口 {port_num} 已启动，但未检测到可用局域网 IPv4（可改用单节点二维码直扫）"),
+                    );
+                } else {
+                    state.append_log(
+                        "INFO",
+                        "mihomo",
+                        format!("本机与局域网临时订阅已启动（端口 {port_num}，已启用令牌校验）"),
+                    );
+                }
+            } else {
+                state.append_log(
+                    "INFO",
+                    "mihomo",
+                    format!("本机临时订阅已启动（127.0.0.1:{port_num}，已启用令牌校验）"),
+                );
+            }
             Ok(json!({
                 "ok": true,
                 "url": url,
+                "lan_url": lan_url,
+                "shadowrocket_sub_uri": shadowrocket_sub_uri,
+                "node_uris": node_uris,
                 "client_links": links,
                 "remaining_seconds": sub["remaining_seconds"],
                 "remaining_hits": sub["remaining_hits"],
@@ -805,6 +837,18 @@ mod tests {
         assert!(yaml.contains("type: vless"));
         assert!(yaml.contains("servername: www.apple.com"));
 
+        use base64::Engine;
+        let (b64_sub, node_uris) =
+            clash::render_base64_subscription(&ws, &store, None).expect("render base64 sub");
+        assert_eq!(node_uris.len(), 1);
+        assert!(node_uris[0].uri.starts_with("vless://"));
+        assert!(node_uris[0].uri.contains("security=reality"));
+        assert!(node_uris[0].uri.contains("sni=www.apple.com"));
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&b64_sub)
+            .expect("decode base64 sub");
+        assert_eq!(String::from_utf8(decoded).expect("utf8"), node_uris[0].uri);
+
         let snap = load_workspace_snapshot(&ws, &[], json!({"active": false})).expect("load snapshot");
         assert_eq!(snap.nodes.len(), 1);
         assert_eq!(snap.plans.len(), 1);
@@ -815,6 +859,117 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&secrets_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_render_proxy_uris_hysteria2() {
+        let ws = temp_dir("ws-hy2");
+        let secrets_dir = temp_dir("dpapi-hy2");
+        let store = LocalSecretStore::new(&secrets_dir);
+        let payload = CreateNodePayload {
+            name: "jp-hy2-01".to_string(),
+            protocol: "hysteria2".to_string(),
+            ip: "203.0.113.10".to_string(),
+            port: Some(8443),
+            sni: Some("bing.com".to_string()),
+            provider: Some("vultr".to_string()),
+            region: Some("日本".to_string()),
+            group: None,
+            ssh_user: None,
+            ssh_port: None,
+            ssh_auth_mode: None,
+            ssh_key_path: None,
+            ssh_password: None,
+            host_key: None,
+        };
+        create_node_in_workspace(&ws, &store, &payload).expect("create hy2 node");
+        let uris = clash::render_proxy_uris(&ws, &store, None).expect("render proxy uris");
+        assert_eq!(uris.len(), 1);
+        assert!(uris[0].uri.starts_with("hysteria2://"));
+        assert!(uris[0].uri.contains("@203.0.113.10:8443?sni=bing.com&insecure=1#jp-hy2-01"));
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&secrets_dir);
+    }
+
+    #[tokio::test]
+    async fn test_sub_server_format_negotiation_and_head() {
+        use base64::Engine;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let sub = SubscriptionManager::new();
+        let yaml = "proxies:\n  - name: test\n".to_string();
+        let uri_plain = "vless://11111111-1111-1111-1111-111111111111@198.51.100.1:443?security=reality#test";
+        let uri_b64 = base64::engine::general_purpose::STANDARD.encode(uri_plain.as_bytes());
+
+        let status = sub
+            .start(
+                yaml.clone(),
+                uri_b64.clone(),
+                0,
+                120,
+                "all".to_string(),
+                "url-test".to_string(),
+                false,
+            )
+            .await
+            .expect("start sub");
+        let url = status["url"].as_str().expect("url");
+        let port = status["port"].as_u64().expect("port") as u16;
+        let path_and_query = url.split_once(&format!(":{port}")).expect("path").1;
+
+        async fn send_req(port: u16, req: &str) -> String {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("connect");
+            stream.write_all(req.as_bytes()).await.expect("write");
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.expect("read");
+            String::from_utf8_lossy(&buf).to_string()
+        }
+
+        // 1. HEAD must succeed without consuming remaining_hits
+        let head_resp = send_req(
+            port,
+            &format!("HEAD {path_and_query}&format=uri HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(head_resp.starts_with("HTTP/1.1 200 OK"));
+        let (_, head_body) = head_resp.split_once("\r\n\r\n").expect("http split");
+        assert!(head_body.is_empty());
+        assert_eq!(sub.status()["remaining_hits"].as_u64(), Some(10));
+        assert_eq!(sub.status()["served_count"].as_u64(), Some(0));
+
+        // 2. Explicit format=uri returns base64 URI list
+        let uri_resp = send_req(
+            port,
+            &format!("GET {path_and_query}&format=uri HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(uri_resp.contains("Content-Type: text/plain; charset=utf-8"));
+        assert_eq!(uri_resp.split_once("\r\n\r\n").expect("split").1, uri_b64);
+
+        // 3. Shadowrocket User-Agent automatically gets base64 URI list
+        let sr_resp = send_req(
+            port,
+            &format!("GET {path_and_query} HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: Shadowrocket/2024 CFNetwork/1490\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(sr_resp.contains("Content-Type: text/plain; charset=utf-8"));
+        assert_eq!(sr_resp.split_once("\r\n\r\n").expect("split").1, uri_b64);
+
+        // 4. Clash client gets YAML
+        let clash_resp = send_req(
+            port,
+            &format!("GET {path_and_query} HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: clash-verge/v2.0\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(clash_resp.contains("Content-Type: text/yaml; charset=utf-8"));
+        assert_eq!(clash_resp.split_once("\r\n\r\n").expect("split").1, yaml);
+        assert_eq!(sub.status()["remaining_hits"].as_u64(), Some(7));
+
+        let _ = sub.stop();
     }
 
     #[ignore]

@@ -20,6 +20,7 @@ import {
   MigrationState,
   NodeClassifyBy,
   NodeItem,
+  NodeShareUri,
   PlanItem,
   ProbeNodeResult,
   SettingsTab,
@@ -404,11 +405,14 @@ export function App() {
   );
 
   const startLocalSubService = useCallback(
-    async (silent: boolean, clientKeyOverride?: string | null) => {
+    async (silent: boolean, clientKeyOverride?: string | null, allowLan = false) => {
       const targetClient = clientKeyOverride === undefined ? subClientKey : clientKeyOverride;
       if (apiMode) {
         const res = await apiJson<{
           url: string;
+          lan_url?: string;
+          shadowrocket_sub_uri?: string;
+          node_uris?: NodeShareUri[];
           client_links?: Record<string, string>;
           remaining_seconds?: number;
           remaining_hits?: number;
@@ -419,6 +423,7 @@ export function App() {
             ttl: Number(settings.subTtl) || 180,
             strategy: settings.clashMode,
             client: targetClient,
+            lan: allowLan,
           },
         });
         setSubUrl(res.url);
@@ -660,19 +665,28 @@ export function App() {
       return;
     }
     setSubClientKey(null);
-    setSubClientLabel("通用订阅");
+    setSubClientLabel("Shadowrocket / 通用订阅");
     let resolvedUrl: string;
+    let lanUrl = "";
+    let shadowrocketSubUri = "";
+    let nodeUris: NodeShareUri[] = [];
+    let effectiveTtl = Number(settings.subTtl) || 180;
     try {
-      const started = await startLocalSubService(true, null);
+      const started = await startLocalSubService(true, null, true);
       resolvedUrl = started?.url || buildSubscriptionUrl(null);
+      lanUrl = started?.lan_url || "";
+      shadowrocketSubUri = started?.shadowrocket_sub_uri || "";
+      nodeUris = started?.node_uris || [];
+      if (started?.remaining_seconds) effectiveTtl = started.remaining_seconds;
     } catch (err) {
       showToast((err as Error)?.message || "启动本机订阅失败", "danger");
       return;
     }
     const scopeLabel = importScope === "all" ? "全部分组" : `仅「${importScope}」`;
-    const summary = `${resolvedUrl}\n\n# 订阅范围: ${scopeLabel} (${targetNodes.length} 节点)\n# 兼容客户端: Clash Verge / FlClash / Clash Mi / Hiddify / Sing-box\n# 纳管节点: ${targetNodes
+    const displayEndpoint = lanUrl || resolvedUrl;
+    const summary = `${displayEndpoint}\n\n# 订阅范围: ${scopeLabel} (${targetNodes.length} 节点)\n# 兼容客户端: Shadowrocket (iOS) / Clash Verge / FlClash / Clash Mi / Hiddify / Sing-box\n# 纳管节点: ${targetNodes
       .map((n) => n.name)
-      .join(", ")}\n# 安全边界: 仅监听 127.0.0.1 临时令牌，私钥保持客户端本地密封`;
+      .join(", ")}`;
     setQrModalData({
       mode: "subscription",
       title: translate(lang, "qrModal.subTitle", { scope: scopeLabel }),
@@ -680,9 +694,13 @@ export function App() {
       paneBadge: translate(lang, "qrModal.subPaneBadge"),
       downloadLabel: translate(lang, "qrModal.downloadYaml"),
       copyLabel: translate(lang, "qrModal.copySub"),
-      seed: `sub|${resolvedUrl}`,
-      meta: `${scopeLabel} · ${subCountdown}s 有效 · ${targetNodes.length} 节点`,
+      qrValue: shadowrocketSubUri || resolvedUrl,
+      meta: `${scopeLabel} · ${effectiveTtl}s 有效 · ${targetNodes.length} 节点`,
       text: summary,
+      lanUrl,
+      shadowrocketSubUri,
+      nodeUris,
+      scopeLabel,
     });
   };
 
@@ -1417,7 +1435,7 @@ export function App() {
                       paneBadge: translate(lang, "qrModal.paneBadge"),
                       downloadLabel: translate(lang, "qrModal.downloadConf"),
                       copyLabel: translate(lang, "qrModal.copyConf"),
-                      seed: `${device.id}|${device.pubKey}|${device.tunnelIp}`,
+                      qrValue: conf,
                       meta: `${device.tunnelIp} · ${node ? node.name : ""}`,
                       text: conf,
                       deviceSlug: device.name.toLowerCase().replace(/[^a-z0-9-]+/g, "-"),
@@ -1653,14 +1671,20 @@ export function App() {
           data={qrModalData}
           lang={lang}
           onClose={() => setQrModalData(null)}
-          onCopy={() => {
+          onCopy={(text, kind) => {
             if (!qrModalData) return;
-            if (qrModalData.mode === "subscription") {
+            if (kind === "local-sub") {
               handleCopySubUrl();
               return;
             }
-            navigator.clipboard?.writeText(qrModalData.text).catch(() => {});
-            showToast("已复制脱敏 WireGuard 配置", "ok");
+            navigator.clipboard?.writeText(text).catch(() => {});
+            if (kind === "lan-sub") {
+              showToast("已复制局域网临时订阅链接", "ok");
+            } else if (kind === "node-uri") {
+              showToast("已复制节点分享链接", "ok");
+            } else {
+              showToast("已复制脱敏 WireGuard 配置", "ok");
+            }
           }}
           onDownload={() => {
             if (!qrModalData) return;

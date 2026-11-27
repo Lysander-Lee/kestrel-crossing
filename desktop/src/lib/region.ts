@@ -225,38 +225,3 @@ export const PROTOCOL_BADGES: Record<string, { short: string; full: string; colo
 export function getProtocolMeta(proto: string | undefined) {
   return PROTOCOL_BADGES[proto || "wireguard"] || PROTOCOL_BADGES.wireguard;
 }
-
-export function buildQrCells(seed: string): Array<{ r: number; c: number }> {
-  const size = 21;
-  let h = 2166136261;
-  for (let i = 0; i < seed.length; i += 1) {
-    h ^= seed.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  const isFinder = (r: number, c: number, fr: number, fc: number): boolean | null => {
-    const dr = r - fr;
-    const dc = c - fc;
-    if (dr < 0 || dr > 6 || dc < 0 || dc > 6) return null;
-    if (dr === 0 || dr === 6 || dc === 0 || dc === 6) return true;
-    return dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4;
-  };
-  const cells: Array<{ r: number; c: number }> = [];
-  for (let r = 0; r < size; r += 1) {
-    for (let c = 0; c < size; c += 1) {
-      let dark = isFinder(r, c, 0, 0);
-      if (dark === null) dark = isFinder(r, c, 0, size - 7);
-      if (dark === null) dark = isFinder(r, c, size - 7, 0);
-      if (dark === null) {
-        if (r === 6 || c === 6) {
-          dark = (r + c) % 2 === 0;
-        } else {
-          h ^= r * 31 + c * 17 + 7;
-          h = Math.imul(h, 16777619);
-          dark = ((h >>> 24) & 1) === 1;
-        }
-      }
-      if (dark) cells.push({ r, c });
-    }
-  }
-  return cells;
-}

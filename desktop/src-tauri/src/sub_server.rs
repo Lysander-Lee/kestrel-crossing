@@ -1,3 +1,5 @@
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -18,6 +20,9 @@ fn unix_now() -> u64 {
 struct ActiveSubState {
     active: bool,
     url: String,
+    lan_enabled: bool,
+    lan_url: String,
+    shadowrocket_sub_uri: String,
     token: String,
     port: u16,
     scope: String,
@@ -55,6 +60,9 @@ impl SubscriptionManager {
         json!({
             "active": st.active,
             "url": if st.active { st.url.as_str() } else { "" },
+            "lan_enabled": if st.active { st.lan_enabled } else { false },
+            "lan_url": if st.active { st.lan_url.as_str() } else { "" },
+            "shadowrocket_sub_uri": if st.active { st.shadowrocket_sub_uri.as_str() } else { "" },
             "port": st.port,
             "scope": st.scope,
             "strategy": st.strategy,
@@ -67,6 +75,9 @@ impl SubscriptionManager {
     pub fn stop(&self) -> Value {
         let mut st = self.inner.lock().expect("sub lock");
         st.active = false;
+        st.lan_enabled = false;
+        st.lan_url.clear();
+        st.shadowrocket_sub_uri.clear();
         st.remaining_hits = 0;
         st.served_count = 0;
         if let Some(tx) = st.shutdown_tx.take() {
@@ -79,23 +90,40 @@ impl SubscriptionManager {
     pub async fn start(
         &self,
         yaml_content: String,
+        uri_base64_content: String,
         preferred_port: u16,
         ttl_seconds: u64,
         scope: String,
         strategy: String,
+        allow_lan: bool,
     ) -> Result<Value, String> {
         let _ = self.stop();
 
         let bind_port = if preferred_port >= 1024 { preferred_port } else { 0 };
-        let listener = match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], bind_port))).await {
+        let bind_ip = if allow_lan { [0, 0, 0, 0] } else { [127, 0, 0, 1] };
+        let listener = match TcpListener::bind(SocketAddr::from((bind_ip, bind_port))).await {
             Ok(l) => l,
-            Err(_) => TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            Err(_) => TcpListener::bind(SocketAddr::from((bind_ip, 0)))
                 .await
                 .map_err(|e| format!("无法绑定本地临时订阅端口：{e}"))?,
         };
         let actual_port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let token = Uuid::new_v4().simple().to_string();
         let url = format!("http://127.0.0.1:{actual_port}/sub?token={token}");
+        let (lan_url, shadowrocket_sub_uri) = if allow_lan {
+            if let Some(lan_ip) = crate::probe::detect_lan_ipv4() {
+                let lu = format!("http://{lan_ip}:{actual_port}/sub?token={token}&format=uri");
+                let sr = format!(
+                    "sub://{}#Kestrel%20Crossing",
+                    URL_SAFE_NO_PAD.encode(lu.as_bytes())
+                );
+                (lu, sr)
+            } else {
+                (String::new(), String::new())
+            }
+        } else {
+            (String::new(), String::new())
+        };
         let expires_at = unix_now() + ttl_seconds.clamp(30, 3600);
         let (tx, mut rx) = oneshot::channel::<()>();
 
@@ -103,12 +131,15 @@ impl SubscriptionManager {
             let mut st = self.inner.lock().expect("sub lock");
             st.active = true;
             st.url = url;
+            st.lan_enabled = allow_lan;
+            st.lan_url = lan_url;
+            st.shadowrocket_sub_uri = shadowrocket_sub_uri;
             st.token = token.clone();
             st.port = actual_port;
             st.scope = scope;
             st.strategy = strategy;
             st.expires_at = expires_at;
-            st.remaining_hits = 6;
+            st.remaining_hits = 10;
             st.served_count = 0;
             st.shutdown_tx = Some(tx);
         }
@@ -121,25 +152,48 @@ impl SubscriptionManager {
                     accept_res = listener.accept() => {
                         let Ok((mut stream, _)) = accept_res else { break };
                         let yaml_ref = yaml_content.clone();
+                        let uri_b64_ref = uri_base64_content.clone();
                         let token_ref = token.clone();
                         let state_ref = Arc::clone(&shared);
                         tokio::spawn(async move {
-                            let mut buf = [0u8; 2048];
+                            let mut buf = [0u8; 4096];
                             let n = stream.read(&mut buf).await.unwrap_or(0);
                             let req = String::from_utf8_lossy(&buf[..n]);
-                            let first_line = req.lines().next().unwrap_or("");
-                            let target = first_line.split_whitespace().nth(1).unwrap_or("");
+                            let mut lines = req.lines();
+                            let first_line = lines.next().unwrap_or("");
+                            let mut parts = first_line.split_whitespace();
+                            let method = parts.next().unwrap_or("");
+                            let target = parts.next().unwrap_or("");
+                            let is_head = method.eq_ignore_ascii_case("HEAD");
+                            let is_get = method.eq_ignore_ascii_case("GET");
+
+                            let mut user_agent = String::new();
+                            for line in lines {
+                                if line.trim().is_empty() {
+                                    break;
+                                }
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("user-agent") {
+                                        user_agent = v.trim().to_ascii_lowercase();
+                                        break;
+                                    }
+                                }
+                            }
+
                             let expected_prefix = format!("/sub?token={token_ref}");
-                            let authorized = target == expected_prefix || target.starts_with(&format!("{expected_prefix}&"));
+                            let authorized = (is_get || is_head)
+                                && (target == expected_prefix || target.starts_with(&format!("{expected_prefix}&")));
 
                             if authorized {
                                 let allow = {
                                     let mut st = state_ref.lock().expect("sub lock");
                                     if st.active && unix_now() < st.expires_at && st.remaining_hits > 0 {
-                                        st.remaining_hits -= 1;
-                                        st.served_count += 1;
-                                        if st.remaining_hits == 0 {
-                                            st.active = false;
+                                        if !is_head {
+                                            st.remaining_hits -= 1;
+                                            st.served_count += 1;
+                                            if st.remaining_hits == 0 {
+                                                st.active = false;
+                                            }
                                         }
                                         true
                                     } else {
@@ -148,13 +202,41 @@ impl SubscriptionManager {
                                     }
                                 };
                                 if allow {
-                                    let body = yaml_ref.as_bytes();
+                                    let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
+                                    let wants_uri_explicit = query.split('&').any(|p| {
+                                        matches!(p, "format=uri" | "format=base64" | "format=shadowrocket")
+                                    });
+                                    let wants_clash_explicit = query.split('&').any(|p| {
+                                        matches!(p, "format=clash" | "format=yaml")
+                                    });
+                                    let ua_prefers_uri = !wants_clash_explicit
+                                        && ["shadowrocket", "quantumult", "v2ray", "streisand"]
+                                            .iter()
+                                            .any(|kw| user_agent.contains(kw));
+                                    let use_uri_format = wants_uri_explicit || ua_prefers_uri;
+
+                                    let (content_type, disposition, body_str) = if use_uri_format {
+                                        (
+                                            "text/plain; charset=utf-8",
+                                            "inline",
+                                            uri_b64_ref.as_str(),
+                                        )
+                                    } else {
+                                        (
+                                            "text/yaml; charset=utf-8",
+                                            "attachment; filename=\"Personal VPN Manager.yaml\"",
+                                            yaml_ref.as_str(),
+                                        )
+                                    };
+                                    let body = body_str.as_bytes();
                                     let resp = format!(
-                                        "HTTP/1.1 200 OK\r\nContent-Type: text/yaml; charset=utf-8\r\nContent-Disposition: attachment; filename=\"Personal VPN Manager.yaml\"\r\nprofile-update-interval: 24\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Disposition: {disposition}\r\nprofile-update-interval: 24\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                         body.len()
                                     );
                                     let _ = stream.write_all(resp.as_bytes()).await;
-                                    let _ = stream.write_all(body).await;
+                                    if !is_head {
+                                        let _ = stream.write_all(body).await;
+                                    }
                                     return;
                                 }
                             }
