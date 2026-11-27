@@ -1,0 +1,163 @@
+import { Laptop, Monitor, Plus, QrCode, RotateCw, Smartphone, Trash2 } from "lucide-react";
+import { EmptyCard } from "../components/EmptyCard";
+import { StatusBadge } from "../components/StatusBadge";
+import { Locale, translate } from "../i18n";
+import { DeviceItem, NodeItem } from "../types/api";
+
+interface DevicesViewProps {
+  devices: DeviceItem[];
+  nodes: NodeItem[];
+  lang: Locale;
+  onAddDevice: () => void;
+  onAddNode: () => void;
+  onOpenQr: (deviceId: string) => void;
+  onRotateKey: (deviceId: string) => void;
+  onRevokeDevice: (deviceId: string) => void;
+}
+
+export function DevicesView({
+  devices,
+  nodes,
+  lang,
+  onAddDevice,
+  onAddNode,
+  onOpenQr,
+  onRotateKey,
+  onRevokeDevice,
+}: DevicesViewProps) {
+  if (!devices.length) {
+    return (
+      <EmptyCard
+        title={translate(lang, "devices.empty")}
+        actionLabel={translate(lang, nodes.length ? "toolbar.addDevice" : "devices.addFirstNode")}
+        onAction={nodes.length ? onAddDevice : onAddNode}
+      />
+    );
+  }
+
+  const deviceIcon = (platform: string) => {
+    if (platform === "mobile") return <Smartphone className="w-4 h-4" />;
+    if (platform === "laptop") return <Laptop className="w-4 h-4" />;
+    return <Monitor className="w-4 h-4" />;
+  };
+
+  return (
+    <>
+      <div className="flex items-center justify-between gap-3">
+        <div className="text-[12px] font-medium" style={{ color: "var(--muted-foreground)" }}>
+          {translate(lang, "devices.authorized")} <span className="tabular-nums">({devices.length})</span>
+        </div>
+        <button
+          type="button"
+          onClick={onAddDevice}
+          className="btn-spring shrink-0 px-3.5 h-8 rounded-full text-[12px] font-semibold text-white inline-flex items-center gap-1.5"
+          style={{ background: "var(--accent)" }}
+        >
+          <Plus className="w-3.5 h-3.5" />
+          <span>{translate(lang, "toolbar.addDevice")}</span>
+        </button>
+      </div>
+
+      <div className="panel-surface rounded-2xl overflow-x-auto w-0 min-w-full">
+        <table className="w-full text-left border-collapse">
+          <thead>
+            <tr
+              className="border-b text-[11.5px] font-medium whitespace-nowrap"
+              style={{ borderColor: "var(--border)", color: "var(--muted-foreground)" }}
+            >
+              <th className="py-2.5 pl-5 pr-3">{translate(lang, "devices.col.device")}</th>
+              <th className="py-2.5 px-3">{translate(lang, "devices.col.status")}</th>
+              <th className="py-2.5 px-3">{translate(lang, "devices.col.node")}</th>
+              <th className="py-2.5 px-3">{translate(lang, "devices.col.tunnelIp")}</th>
+              <th className="py-2.5 px-3">{translate(lang, "devices.col.handshake")}</th>
+              <th className="py-2.5 pl-3 pr-5 text-right">{translate(lang, "devices.col.actions")}</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y text-[12.5px]" style={{ borderColor: "var(--border)" }}>
+            {devices.map((d) => {
+              const node = nodes.find((n) => n.id === d.nodeId);
+              const revoked = d.status === "revoked";
+              const statusText =
+                d.status === "online"
+                  ? translate(lang, "devices.online")
+                  : revoked
+                    ? translate(lang, "devices.revoked")
+                    : translate(lang, "devices.offline");
+              return (
+                <tr key={d.id} className={`row-hover transition-colors ${revoked ? "opacity-60" : ""}`}>
+                  <td className="py-3 pl-5 pr-3">
+                    <div className="flex items-center gap-2.5">
+                      <span
+                        className="w-8 h-8 rounded-lg border flex items-center justify-center shrink-0"
+                        style={{ background: "var(--hover)", borderColor: "var(--border)", color: "var(--body-foreground)" }}
+                      >
+                        {deviceIcon(d.platform)}
+                      </span>
+                      <div>
+                        <div className="font-medium">{d.name}</div>
+                        <div className="text-[11px] mono" style={{ color: "var(--tertiary-foreground)" }}>
+                          {d.pubKey.slice(0, 18)}...
+                        </div>
+                      </div>
+                    </div>
+                  </td>
+                  <td className="py-3 px-3 whitespace-nowrap">
+                    <div className="inline-flex items-center gap-1.5">
+                      <StatusBadge status={d.status} lang={lang} />
+                      <span className="text-[12px]" style={{ color: "var(--body-foreground)" }}>
+                        {statusText}
+                      </span>
+                    </div>
+                  </td>
+                  <td className="py-3 px-3 font-medium whitespace-nowrap">
+                    {node ? node.name : translate(lang, "devices.unbound")}
+                  </td>
+                  <td className="py-3 px-3 mono text-[12px] whitespace-nowrap">{d.tunnelIp}</td>
+                  <td className="py-3 px-3 tabular-nums text-[12px] whitespace-nowrap" style={{ color: "var(--muted-foreground)" }}>
+                    {d.lastHandshake}
+                  </td>
+                  <td className="py-3 pl-3 pr-5 text-right whitespace-nowrap">
+                    <div className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={revoked}
+                        onClick={() => onOpenQr(d.id)}
+                        title={translate(lang, "devices.action.qr")}
+                        aria-label={translate(lang, "devices.action.qr")}
+                        className="icon-btn-sm btn-spring"
+                        style={{ color: "var(--accent)" }}
+                      >
+                        <QrCode className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={revoked}
+                        onClick={() => onRotateKey(d.id)}
+                        title={translate(lang, "devices.action.rotate")}
+                        aria-label={translate(lang, "devices.action.rotate")}
+                        className="icon-btn-sm btn-spring"
+                      >
+                        <RotateCw className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={revoked}
+                        onClick={() => onRevokeDevice(d.id)}
+                        title={translate(lang, "devices.action.revoke")}
+                        aria-label={translate(lang, "devices.action.revoke")}
+                        className="icon-btn-sm btn-spring"
+                        style={{ color: "var(--danger)" }}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </>
+  );
+}

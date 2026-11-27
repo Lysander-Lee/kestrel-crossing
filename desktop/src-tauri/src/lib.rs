@@ -163,8 +163,7 @@ async fn handle_create_node(state: &AppState, body: Value) -> Result<Value, Stri
     let fetch_hk = body.get("fetch_host_key").and_then(|v| v.as_bool()).unwrap_or(false);
     if fetch_hk && payload.host_key.as_deref().map(str::trim).unwrap_or("").is_empty() {
         let port = payload.ssh_port.unwrap_or(22);
-        let ip_clone = payload.ip.clone();
-        if let Ok(Ok(res)) = tokio::task::spawn_blocking(move || ssh::scan_host_key(&ip_clone, port)).await {
+        if let Ok(res) = ssh::scan_host_key(&payload.ip, port).await {
             payload.host_key = res.get("host_key").and_then(|v| v.as_str()).map(ToOwned::to_owned);
         }
     }
@@ -206,12 +205,7 @@ async fn handle_observe_node(state: &AppState, node_id: String) -> Result<Value,
     let store = LocalSecretStore::open_default()?;
     let ssh_auth = ssh::resolve_node_ssh_auth(&state.workspace, &store, &spec)?;
 
-    let spec_clone = spec.clone();
-    let guest = match tokio::task::spawn_blocking(move || ssh::observe_remote(&spec_clone, &ssh_auth))
-        .await
-        .map_err(|e| format!("观测任务异常中止：{e}"))
-        .and_then(|res| res)
-    {
+    let guest = match ssh::observe_remote(&spec, &ssh_auth).await {
         Ok(g) => g,
         Err(e) => {
             state.append_log("ERROR", "ssh", format!("{node_id} 只读观测失败：{e}"));
@@ -313,11 +307,9 @@ async fn handle_approve_execute(state: &AppState, plan_digest: String) -> Result
 
     let store = LocalSecretStore::open_default()?;
     let ssh_auth = ssh::resolve_node_ssh_auth(&state.workspace, &store, &spec)?;
-    let spec_obs = spec.clone();
-    let auth_obs = ssh_auth.clone();
-    let actual_guest = tokio::task::spawn_blocking(move || ssh::observe_remote(&spec_obs, &auth_obs))
+    let actual_guest = ssh::observe_remote(&spec, &ssh_auth)
         .await
-        .map_err(|e| format!("核验观测异常：{e}"))??;
+        .map_err(|e| format!("核验观测异常：{e}"))?;
     let baseline_guest = &plan["observation"]["guest"];
     if canonical_json(&actual_guest) != canonical_json(baseline_guest) {
         return Err("远端节点状态自上次观测后发生漂移，请重新生成计划。".to_string());
@@ -340,13 +332,14 @@ async fn handle_approve_execute(state: &AppState, plan_digest: String) -> Result
     }
 
     journal.begin(&plan_digest, &node_id)?;
-    let mutate_res: Result<(String, Value), String> = tokio::task::spawn_blocking(move || {
+    let mutate_res: Result<(String, Value), String> = async {
         let outcome = ssh::mutate_remote(
             &plan,
             priv_key.as_deref().map(Vec::as_slice),
             client_sec.as_deref().map(Vec::as_slice),
             &ssh_auth,
-        )?;
+        )
+        .await?;
         let status = outcome
             .get("status")
             .and_then(|v| v.as_str())
@@ -355,15 +348,13 @@ async fn handle_approve_execute(state: &AppState, plan_digest: String) -> Result
         if status != "applied" && status != "rolled_back" {
             return Err("远端返回了未确认的执行状态。".to_string());
         }
-        let observed_after = ssh::observe_remote(&spec, &ssh_auth)?;
+        let observed_after = ssh::observe_remote(&spec, &ssh_auth).await?;
         if canonical_json(&observed_after) != canonical_json(&outcome["baseline"]) {
             return Err("部署后只读观测与回执基线不一致。".to_string());
         }
         Ok((status, observed_after))
-    })
-    .await
-    .map_err(|_| "Node outcome is unknown. Writes paused; obtain a fresh read-only observation.".to_string())
-    .and_then(|inner| inner);
+    }
+    .await;
 
     match mutate_res {
         Ok((status, observed_after)) => {
@@ -492,17 +483,15 @@ async fn api_dispatch(
             Ok(lookup_ip_metadata(ip).await)
         }
         ("POST", "/api/v1/nodes/scan-host-key") => {
-            let ip = body_val.get("ip").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let ip = body_val.get("ip").and_then(|v| v.as_str()).unwrap_or("");
             let port = body_val.get("ssh_port").and_then(|v| v.as_u64()).unwrap_or(22) as u16;
-            tokio::task::spawn_blocking(move || ssh::scan_host_key(&ip, port))
-                .await
-                .map_err(|e| e.to_string())?
+            ssh::scan_host_key(ip, port).await
         }
         ("POST", "/api/v1/nodes/probe-ssh") => {
-            let ip = body_val.get("ip").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let ip = body_val.get("ip").and_then(|v| v.as_str()).unwrap_or("");
             let port = body_val.get("ssh_port").and_then(|v| v.as_u64()).unwrap_or(22) as u16;
-            let pref = body_val.get("ssh_user").and_then(|v| v.as_str()).map(ToOwned::to_owned);
-            let hk = body_val.get("host_key").and_then(|v| v.as_str()).map(ToOwned::to_owned);
+            let pref = body_val.get("ssh_user").and_then(|v| v.as_str());
+            let hk = body_val.get("host_key").and_then(|v| v.as_str());
             let auth_mode = body_val
                 .get("ssh_auth_mode")
                 .and_then(|v| v.as_str())
@@ -561,11 +550,7 @@ async fn api_dispatch(
                     ssh::SshAuth::Key(id_path)
                 }
             };
-            tokio::task::spawn_blocking(move || {
-                ssh::probe_ssh_login(&ip, port, pref.as_deref(), hk.as_deref(), &ssh_auth)
-            })
-            .await
-            .map_err(|e| e.to_string())?
+            ssh::probe_ssh_login(ip, port, pref, hk, &ssh_auth).await
         }
         ("POST", "/api/v1/settings") => {
             let saved = save_settings(&state.workspace, &body_val)?;
@@ -847,9 +832,8 @@ mod tests {
         println!("NODE us-gcp-01 endpoint={endpoint} ssh_port={ssh_port} mode={}", spec["ssh_auth_mode"]);
 
         // 1. Verify host key scan + fingerprint match
-        let scanned = tokio::task::spawn_blocking(move || ssh::scan_host_key("203.0.113.55", 22))
+        let scanned = ssh::scan_host_key("203.0.113.55", 22)
             .await
-            .unwrap()
             .expect("scan_host_key failed");
         println!("SCAN_HOST_KEY ok fp={}", scanned["fingerprint"]);
         assert_eq!(scanned["host_key"].as_str(), spec["host_key"].as_str());

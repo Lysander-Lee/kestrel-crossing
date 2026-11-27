@@ -1,0 +1,1707 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { LogDrawer } from "./components/LogDrawer";
+import { Sidebar } from "./components/Sidebar";
+import { WorkspaceSkeleton } from "./components/Skeleton";
+import { SubBanner } from "./components/SubBanner";
+import { ToastHost } from "./components/ToastHost";
+import { Toolbar } from "./components/Toolbar";
+import { useTheme } from "./hooks/useTheme";
+import { normalizeLocale, translate } from "./i18n";
+import { apiJson, getWindowBridge, isTauriRuntime } from "./lib/api";
+import { createDemoSnapshot, nowTimeStr } from "./lib/demoData";
+import { isMacOS } from "./lib/platform";
+import { formatRevision, getNodeGroups, getProtocolMeta } from "./lib/region";
+import {
+  AppSettings,
+  BackupItem,
+  ChangesTab,
+  DeviceItem,
+  LogEntry,
+  MigrationState,
+  NodeClassifyBy,
+  NodeItem,
+  PlanItem,
+  ProbeNodeResult,
+  SettingsTab,
+  SubscriptionStatus,
+  ToastMessage,
+  ToastTone,
+  UpdateCheckResult,
+  ViewKey,
+  WorkspaceSnapshot,
+} from "./types/api";
+import { BackupsView } from "./views/BackupsView";
+import { ChangesView } from "./views/ChangesView";
+import { DeviceModal } from "./views/DeviceModal";
+import { DevicesView } from "./views/DevicesView";
+import { NodeDrawer } from "./views/NodeDrawer";
+import { NodeFormSubmit, NodeModal } from "./views/NodeModal";
+import { NodesView } from "./views/NodesView";
+import { QrModal, QrModalData } from "./views/QrModal";
+import { SettingsModal, UpdatePanelState } from "./views/SettingsModal";
+import { WorkspaceView } from "./views/WorkspaceView";
+
+const CLIENT_SCHEMES: Record<string, { label: string; scheme: (url: string) => string }> = {
+  "clash-verge": {
+    label: "Clash Verge",
+    scheme: (url) => `clash://install-config?url=${encodeURIComponent(url)}&name=PersonalVPN`,
+  },
+  flclash: {
+    label: "FlClash",
+    scheme: (url) => `flclash://install-config?url=${encodeURIComponent(url)}&name=PersonalVPN`,
+  },
+  "clash-mi": {
+    label: "Clash Mi",
+    scheme: (url) => `clashmi://install-config?url=${encodeURIComponent(url)}&name=PersonalVPN`,
+  },
+  hiddify: {
+    label: "Hiddify",
+    scheme: (url) => `hiddify://import/${encodeURIComponent(url)}#PersonalVPN`,
+  },
+  "sing-box": {
+    label: "Sing-box",
+    scheme: (url) => `sing-box://import-remote-profile?url=${encodeURIComponent(url)}#PersonalVPN`,
+  },
+};
+
+function getInitialSettings(): AppSettings {
+  let theme: AppSettings["theme"] = "system";
+  let language = "zh-CN";
+  try {
+    const cachedTheme = localStorage.getItem("pvm_theme");
+    if (cachedTheme === "light" || cachedTheme === "dark" || cachedTheme === "system") {
+      theme = cachedTheme;
+    }
+    const cachedLang = localStorage.getItem("pvm_lang");
+    if (cachedLang === "zh-CN" || cachedLang === "en-US") {
+      language = cachedLang;
+    }
+  } catch {
+    // ignore
+  }
+  return {
+    wsDir: "~/.pvm-workspace",
+    sshKeyPath: "~/.ssh/id_ed25519",
+    subPort: 54312,
+    subTtl: 180,
+    clashMode: "url-test",
+    theme,
+    language,
+    autoCheckUpdates: true,
+    updateRepo: "Lysander-Lee/kestrel-crossing",
+    appVersion: "0.1.1",
+  };
+}
+
+export function App() {
+  const isMac = useMemo(() => isMacOS(), []);
+  const windowBridge = useMemo(() => getWindowBridge(), []);
+  const showWindowControls = Boolean(windowBridge) && !isMac;
+
+  const [hydrated, setHydrated] = useState(false);
+  const [apiMode, setApiMode] = useState(false);
+  const [demoMode, setDemoMode] = useState(true);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem("pvm_sidebar_collapsed") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [isMaximized, setIsMaximized] = useState(false);
+
+  const [view, setView] = useState<ViewKey>("workspace");
+  const [changesTab, setChangesTab] = useState<ChangesTab>("plans");
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [selectedPlanId, setSelectedPlanId] = useState<string | null>(null);
+
+  const [nodeQuery, setNodeQuery] = useState("");
+  const [nodeClassifyBy, setNodeClassifyBy] = useState<NodeClassifyBy>("group");
+  const [nodeGroupFilter, setNodeGroupFilter] = useState("all");
+  const [nodeRegionFilter, setNodeRegionFilter] = useState("all");
+  const [customGroups, setCustomGroups] = useState<string[]>([]);
+  const [importScope, setImportScope] = useState("all");
+
+  const [gateBlocked, setGateBlocked] = useState(false);
+  const [blockedNodeId, setBlockedNodeId] = useState<string | null>(null);
+  const [generation, setGeneration] = useState(14);
+  const [convergedCount, setConvergedCount] = useState(19);
+  const [nodes, setNodes] = useState<NodeItem[]>([]);
+  const [devices, setDevices] = useState<DeviceItem[]>([]);
+  const [plans, setPlans] = useState<PlanItem[]>([]);
+  const [migration, setMigration] = useState<MigrationState | null>(null);
+  const [backups, setBackups] = useState<BackupItem[]>([]);
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [settings, setSettings] = useState<AppSettings>(getInitialSettings);
+
+  const [probingAll, setProbingAll] = useState(false);
+  const [probingNodes, setProbingNodes] = useState<Record<string, boolean>>({});
+  const [applyingPlanId, setApplyingPlanId] = useState<string | null>(null);
+  const [cachedAuthCommand, setCachedAuthCommand] = useState("");
+
+  const [logOpen, setLogOpen] = useState(false);
+  const [toast, setToast] = useState<ToastMessage | null>(null);
+  const [nodeModalOpen, setNodeModalOpen] = useState(false);
+  const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
+  const [deviceModalOpen, setDeviceModalOpen] = useState(false);
+  const [qrModalData, setQrModalData] = useState<QrModalData | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
+  const [updateState, setUpdateState] = useState<UpdatePanelState>({
+    checking: false,
+    downloading: false,
+    result: null,
+    downloaded: null,
+    error: null,
+  });
+
+  const [subActive, setSubActive] = useState(false);
+  const [subOpen, setSubOpen] = useState(false);
+  const [subClientKey, setSubClientKey] = useState<string | null>(null);
+  const [subClientLabel, setSubClientLabel] = useState("通用订阅");
+  const [subUrl, setSubUrl] = useState<string | null>(null);
+  const [subClientLinks, setSubClientLinks] = useState<Record<string, string> | null>(null);
+  const [subScopeKey, setSubScopeKey] = useState<string | null>(null);
+  const [subCountdown, setSubCountdown] = useState(180);
+  const [subRemainingHits, setSubRemainingHits] = useState(5);
+
+  const toastTimerRef = useRef<number | undefined>(undefined);
+  const subTimerRef = useRef<number | undefined>(undefined);
+  const launchTimerRef = useRef<number | undefined>(undefined);
+  const fallbackTimerRef = useRef<number | undefined>(undefined);
+  const launchingClientRef = useRef(false);
+  const subPrewarmRef = useRef<{ key: string; promise: Promise<unknown> } | null>(null);
+  const autoUpdateCheckedRef = useRef(false);
+
+  const lang = normalizeLocale(settings.language);
+  useTheme(settings.theme);
+
+  useEffect(() => {
+    document.documentElement.lang = lang;
+    try {
+      localStorage.setItem("pvm_lang", lang);
+    } catch {
+      // ignore
+    }
+  }, [lang]);
+
+  const showToast = useCallback((msg: string, tone: ToastTone = "ok") => {
+    setToast({ id: Date.now(), msg, tone });
+    window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+    }, 2800);
+  }, []);
+
+  const appendLog = useCallback((level: string, source: string, msg: string) => {
+    setLogs((prev) => [{ ts: nowTimeStr(), level, source, msg }, ...prev].slice(0, 80));
+  }, []);
+
+  const applyWorkspaceSnapshot = useCallback((snap: WorkspaceSnapshot) => {
+    if (!snap || !Array.isArray(snap.nodes)) return;
+    setDemoMode(snap.demo_mode !== false);
+    setGateBlocked(Boolean(snap.gate_blocked));
+    setBlockedNodeId(snap.blocked_node_id || null);
+    if (snap.generation !== undefined) setGeneration(snap.generation);
+    if (snap.converged_count !== undefined) setConvergedCount(snap.converged_count);
+    setNodes(snap.nodes);
+    setDevices(snap.devices || []);
+    setPlans(snap.plans || []);
+    setMigration(snap.migration ?? null);
+    setBackups(snap.backups || []);
+    if (Array.isArray(snap.logs)) setLogs(snap.logs);
+    if (snap.settings) {
+      setSettings((prev) => ({ ...prev, ...snap.settings }));
+    }
+    if (snap.subscription?.active) {
+      setSubActive(true);
+      if (snap.subscription.url) setSubUrl(snap.subscription.url);
+      if (snap.subscription.remaining_seconds) setSubCountdown(snap.subscription.remaining_seconds);
+      if (snap.subscription.remaining_hits !== undefined) setSubRemainingHits(snap.subscription.remaining_hits);
+    }
+    document.title = snap.workspace_path ? `Kestrel Crossing · ${snap.workspace_path}` : "Kestrel Crossing";
+    setSelectedPlanId((prev) => prev || snap.plans?.[0]?.id || null);
+  }, []);
+
+  const checkForUpdates = useCallback(
+    async (silent: boolean) => {
+      if (updateState.checking) return;
+      const repo = settings.updateRepo || "Lysander-Lee/kestrel-crossing";
+      setUpdateState((prev) => ({ ...prev, checking: true, error: null, downloaded: null }));
+      try {
+        let res: UpdateCheckResult;
+        if (apiMode) {
+          const qs = repo ? `?repo=${encodeURIComponent(repo)}` : "";
+          res = await apiJson<UpdateCheckResult>(`/api/v1/updates/check${qs}`);
+        } else {
+          res = {
+            ok: true,
+            status: "up_to_date",
+            current_version: settings.appVersion || "0.1.1",
+            latest_version: settings.appVersion || "0.1.1",
+            has_update: false,
+            repo,
+            release_url: `https://github.com/${repo}/releases`,
+            notes: "",
+          };
+        }
+        setUpdateState((prev) => ({ ...prev, checking: false, result: res }));
+        if (!silent) {
+          if (res.has_update) {
+            showToast(translate(lang, "toast.updateAvailable", { version: res.latest_version }), "accent");
+          } else if (res.status === "no_release") {
+            showToast(translate(lang, "toast.noRelease"), "warn");
+          } else {
+            showToast(
+              translate(lang, "toast.upToDate", {
+                version: res.latest_version || settings.appVersion || "0.1.1",
+              }),
+              "ok"
+            );
+          }
+        } else if (res.has_update) {
+          const msg = translate(lang, "toast.updateAvailable", { version: res.latest_version });
+          appendLog("INFO", "updater", msg);
+          showToast(msg, "accent");
+        }
+      } catch (err) {
+        const msg = (err as Error)?.message || translate(lang, "toast.checkUpdateFailed");
+        setUpdateState((prev) => ({ ...prev, checking: false, error: msg }));
+        if (!silent) showToast(msg, "danger");
+      }
+    },
+    [apiMode, appendLog, lang, settings.appVersion, settings.updateRepo, showToast, updateState.checking]
+  );
+
+  // Initial hydration
+  useEffect(() => {
+    let cancelled = false;
+    async function hydrate() {
+      try {
+        if (isTauriRuntime()) {
+          try {
+            const snap = await apiJson<WorkspaceSnapshot>("/api/v1/workspace");
+            if (!cancelled) {
+              setApiMode(true);
+              applyWorkspaceSnapshot(snap);
+              setHydrated(true);
+              document.documentElement.dataset.ready = "1";
+              return;
+            }
+          } catch {
+            // fallback to demo snapshot if backend unavailable
+          }
+        }
+        if (!cancelled) {
+          setApiMode(false);
+          applyWorkspaceSnapshot(createDemoSnapshot("normal"));
+          setHydrated(true);
+          document.documentElement.dataset.ready = "1";
+        }
+      } finally {
+        if (!cancelled) {
+          document.documentElement.dataset.ready = "1";
+        }
+      }
+    }
+    void hydrate();
+    return () => {
+      cancelled = true;
+    };
+  }, [applyWorkspaceSnapshot]);
+
+  // Auto update check after API hydration
+  useEffect(() => {
+    if (!hydrated || !apiMode || autoUpdateCheckedRef.current) return;
+    if (settings.autoCheckUpdates === false) return;
+    autoUpdateCheckedRef.current = true;
+    const timer = window.setTimeout(() => {
+      void checkForUpdates(true);
+    }, 2000);
+    return () => window.clearTimeout(timer);
+  }, [apiMode, checkForUpdates, hydrated, settings.autoCheckUpdates]);
+
+  // Window maximize state listener
+  useEffect(() => {
+    if (!windowBridge || isMac) return;
+    let unlisten: (() => void) | undefined;
+    windowBridge.isMaximized().then(setIsMaximized).catch(() => {});
+    windowBridge
+      .onResized(() => {
+        windowBridge.isMaximized().then(setIsMaximized).catch(() => {});
+      })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+    };
+  }, [isMac, windowBridge]);
+
+  // Disable native browser context menu in desktop app
+  useEffect(() => {
+    const onCtx = (e: MouseEvent) => e.preventDefault();
+    document.addEventListener("contextmenu", onCtx);
+    return () => document.removeEventListener("contextmenu", onCtx);
+  }, []);
+
+  // Global Escape handler (highest modal first)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (qrModalData) setQrModalData(null);
+      else if (deviceModalOpen) setDeviceModalOpen(false);
+      else if (nodeModalOpen) setNodeModalOpen(false);
+      else if (settingsOpen) setSettingsOpen(false);
+      else if (logOpen) setLogOpen(false);
+      else if (view === "nodes" && selectedNodeId) setSelectedNodeId(null);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [deviceModalOpen, logOpen, nodeModalOpen, qrModalData, selectedNodeId, settingsOpen, view]);
+
+  // Cleanup timers on unmount
+  useEffect(() => {
+    return () => {
+      window.clearTimeout(toastTimerRef.current);
+      window.clearInterval(subTimerRef.current);
+      window.clearTimeout(launchTimerRef.current);
+      window.clearTimeout(fallbackTimerRef.current);
+    };
+  }, []);
+
+  const getImportNodes = useCallback(() => {
+    if (importScope === "all") return nodes;
+    const filtered = nodes.filter((n) => ((n.group || "").trim() || "未分组") === importScope);
+    return filtered.length ? filtered : nodes;
+  }, [importScope, nodes]);
+
+  const currentSubScopeKey = useCallback(() => {
+    return `${importScope || "all"}|${settings.clashMode || "url-test"}|${nodes.length}`;
+  }, [importScope, nodes.length, settings.clashMode]);
+
+  const beginLocalCountdown = useCallback(
+    (initialSeconds: number, silent: boolean) => {
+      window.clearInterval(subTimerRef.current);
+      setSubActive(true);
+      setSubOpen(!silent);
+      setSubCountdown(initialSeconds);
+      subTimerRef.current = window.setInterval(() => {
+        setSubCountdown((prev) => {
+          if (prev > 1) return prev - 1;
+          window.clearInterval(subTimerRef.current);
+          setSubActive(false);
+          setSubOpen(false);
+          setSubUrl(null);
+          setSubScopeKey(null);
+          appendLog("INFO", "mihomo", "临时本机订阅令牌已到期自动关闭");
+          return 0;
+        });
+      }, 1000);
+    },
+    [appendLog]
+  );
+
+  const startLocalSubService = useCallback(
+    async (silent: boolean, clientKeyOverride?: string | null) => {
+      const targetClient = clientKeyOverride === undefined ? subClientKey : clientKeyOverride;
+      if (apiMode) {
+        const res = await apiJson<{
+          url: string;
+          client_links?: Record<string, string>;
+          remaining_seconds?: number;
+          remaining_hits?: number;
+        }>("/api/v1/subscription/start", {
+          method: "POST",
+          body: {
+            group: importScope,
+            ttl: Number(settings.subTtl) || 180,
+            strategy: settings.clashMode,
+            client: targetClient,
+          },
+        });
+        setSubUrl(res.url);
+        setSubClientLinks(res.client_links || null);
+        setSubScopeKey(currentSubScopeKey());
+        const ttl = res.remaining_seconds || Number(settings.subTtl) || 180;
+        setSubRemainingHits(res.remaining_hits ?? 10);
+        beginLocalCountdown(ttl, silent);
+        return res;
+      }
+      const ttl = Number(settings.subTtl) || 180;
+      setSubUrl(null);
+      setSubClientLinks(null);
+      setSubScopeKey(currentSubScopeKey());
+      setSubRemainingHits(10);
+      beginLocalCountdown(ttl, silent);
+      return null;
+    },
+    [apiMode, beginLocalCountdown, currentSubScopeKey, importScope, settings.clashMode, settings.subTtl, subClientKey]
+  );
+
+  const buildSubscriptionUrl = useCallback(
+    (clientKey: string | null) => {
+      if (apiMode && subUrl) return subUrl;
+      return `http://127.0.0.1:${settings.subPort}/sub?token=8f3c7a21d9e0b412a91d${
+        clientKey ? `&client=${encodeURIComponent(clientKey)}` : ""
+      }${importScope && importScope !== "all" ? `&group=${encodeURIComponent(importScope)}` : ""}`;
+    },
+    [apiMode, importScope, settings.subPort, subUrl]
+  );
+
+  const prewarmLocalSub = useCallback(() => {
+    if (!apiMode || !getImportNodes().length) return;
+    const key = currentSubScopeKey();
+    if (subActive && subUrl && subScopeKey === key) return;
+    if (subPrewarmRef.current?.key === key) return;
+    const promise = startLocalSubService(true)
+      .catch(() => null)
+      .finally(() => {
+        if (subPrewarmRef.current?.key === key) subPrewarmRef.current = null;
+      });
+    subPrewarmRef.current = { key, promise };
+  }, [apiMode, currentSubScopeKey, getImportNodes, startLocalSubService, subActive, subScopeKey, subUrl]);
+
+  const handleToggleSubBanner = (force?: boolean) => {
+    const show = typeof force === "boolean" ? force : !subOpen;
+    if (show) {
+      startLocalSubService(false).catch((err: Error) => showToast(err.message, "danger"));
+    } else {
+      window.clearInterval(subTimerRef.current);
+      window.clearTimeout(fallbackTimerRef.current);
+      setSubOpen(false);
+      setSubActive(false);
+      setSubUrl(null);
+      setSubScopeKey(null);
+      if (apiMode) {
+        apiJson("/api/v1/subscription/stop", { method: "POST", body: {} }).catch(() => {});
+      }
+    }
+  };
+
+  const handleCopySubUrl = () => {
+    const url = buildSubscriptionUrl(subClientKey);
+    navigator.clipboard?.writeText(url).catch(() => {});
+    showToast("已复制 127.0.0.1 临时订阅链接", "ok");
+  };
+
+  const handleCopyImportSubUrl = async () => {
+    const targetNodes = getImportNodes();
+    if (!targetNodes.length) {
+      showToast("当前范围暂无节点可复制", "warn");
+      return;
+    }
+    setSubClientKey(null);
+    setSubClientLabel("通用订阅");
+    try {
+      const res = await startLocalSubService(false, null);
+      const url = res?.url || buildSubscriptionUrl(null);
+      navigator.clipboard?.writeText(url).catch(() => {});
+      showToast("已复制 127.0.0.1 临时订阅链接", "ok");
+      appendLog("OK", "import", `已生成并复制临时订阅地址 (${Number(settings.subTtl) || 180}s 有效)`);
+    } catch (err) {
+      showToast((err as Error)?.message || "启动本机订阅失败", "danger");
+    }
+  };
+
+  const handleImportToClient = async (clientKey: string) => {
+    const cfg = CLIENT_SCHEMES[clientKey];
+    if (!cfg) return;
+    if (launchingClientRef.current) {
+      showToast("正在拉起客户端，请稍候...", "accent");
+      return;
+    }
+    const targetNodes = getImportNodes();
+    if (!targetNodes.length) {
+      showToast("当前范围暂无节点可导入", "warn");
+      return;
+    }
+    launchingClientRef.current = true;
+    window.clearTimeout(launchTimerRef.current);
+    window.clearTimeout(fallbackTimerRef.current);
+    launchTimerRef.current = window.setTimeout(() => {
+      launchingClientRef.current = false;
+    }, 2000);
+
+    setSubClientKey(clientKey);
+    setSubClientLabel(cfg.label);
+    const scopeText = importScope === "all" ? "全部分组" : `仅「${importScope}」`;
+
+    try {
+      const scopeKey = currentSubScopeKey();
+      let activeUrl = subUrl;
+      let links = subClientLinks;
+      const readySync = !apiMode || (subActive && subUrl && subScopeKey === scopeKey);
+      if (!readySync) {
+        if (subPrewarmRef.current?.key === scopeKey) {
+          await subPrewarmRef.current.promise;
+        }
+        if (!subActive || !subUrl || subScopeKey !== scopeKey) {
+          const started = await startLocalSubService(true, clientKey);
+          if (started) {
+            activeUrl = started.url;
+            links = started.client_links || null;
+          }
+        }
+      }
+      const resolvedUrl = activeUrl || buildSubscriptionUrl(clientKey);
+      const deepLink = links?.[clientKey] || cfg.scheme(resolvedUrl);
+
+      if (apiMode) {
+        await apiJson("/api/v1/subscription/launch", { method: "POST", body: { uri: deepLink } });
+      } else {
+        window.location.assign(deepLink);
+      }
+
+      appendLog(
+        "INFO",
+        "launcher",
+        `已调用系统协议拉起 ${cfg.label}（${scopeText} · ${targetNodes.length} 节点 · ${deepLink.split("?")[0].split("/")[0]}//...）`
+      );
+      showToast(`正在拉起 ${cfg.label} 自动导入（${scopeText}）...`, "accent");
+
+      if (apiMode) {
+        fallbackTimerRef.current = window.setTimeout(async () => {
+          try {
+            const st = await apiJson<SubscriptionStatus>("/api/v1/subscription/status");
+            if ((st.served_count ?? 0) > 0) {
+              if (st.remaining_hits !== undefined) setSubRemainingHits(st.remaining_hits);
+              showToast(`${cfg.label} 已成功拉取本机订阅`, "ok");
+              appendLog("OK", "launcher", `${cfg.label} 已完成回源拉取（${st.served_count} 次）`);
+            } else {
+              setSubOpen(true);
+              showToast(`未检测到 ${cfg.label} 拉取；若客户端报 502，请关闭代理后导入或直接下载 .yaml`, "warn");
+              appendLog(
+                "WARN",
+                "launcher",
+                `3.5 秒内未收到 ${cfg.label} 回源请求：若客户端启用了全局/TUN 代理访问 127.0.0.1 可能返回 502，可取消勾选代理后导入或直接「下载本地配置 (.yaml)」`
+              );
+            }
+          } catch {
+            // ignore
+          }
+        }, 3500);
+      }
+    } catch (err) {
+      showToast((err as Error)?.message || "启动本机订阅失败", "danger");
+    }
+  };
+
+  const handleExportClash = async () => {
+    const targetNodes = getImportNodes();
+    if (!targetNodes.length) {
+      showToast("当前工作区无节点可导出", "warn");
+      return;
+    }
+    const scopeLabel = importScope === "all" ? "全部分组" : `仅「${importScope}」`;
+    if (apiMode) {
+      try {
+        const url = `/api/v1/export/clash?group=${encodeURIComponent(importScope || "all")}&strategy=${encodeURIComponent(
+          settings.clashMode || "url-test"
+        )}`;
+        const filename = importScope === "all" ? "pvm-mihomo.yaml" : `pvm-mihomo-${importScope}.yaml`;
+        const res = await apiJson<{ yaml?: string }>(url);
+        const blob = new Blob([res.yaml || ""], { type: "text/yaml;charset=utf-8" });
+        const objUrl = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = objUrl;
+        a.download = filename;
+        a.click();
+        window.setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
+        appendLog("OK", "mihomo", `已触发 Clash Meta 配置下载 (${scopeLabel} · ${targetNodes.length} 节点)`);
+        showToast(`已开始下载 Clash Meta 配置（${scopeLabel}）`, "ok");
+      } catch (err) {
+        showToast((err as Error)?.message || "导出配置失败", "danger");
+      }
+      return;
+    }
+
+    const mode = settings.clashMode || "url-test";
+    const lines = ["mixed-port: 7890", "mode: rule", "proxies:"];
+    for (const n of targetNodes) {
+      lines.push(`  - name: ${n.name}`);
+      lines.push("    type: wireguard");
+      lines.push(`    server: ${n.ip}`);
+      lines.push(`    port: ${n.port}`);
+      lines.push(`    public-key: ${n.wgPub}`);
+      lines.push("    private-key: <CLIENT_PRIVATE_KEY_SEALED_IN_DEVICE>");
+    }
+    lines.push("proxy-groups:");
+    const groups = getNodeGroups(nodes);
+    if (importScope === "all" && groups.length > 1) {
+      lines.push("  - name: Personal VPN");
+      lines.push("    type: select");
+      lines.push(`    proxies: [${groups.map((g) => g.name).join(", ")}]`);
+      for (const g of groups) {
+        const members = targetNodes.filter((n) => ((n.group || "").trim() || "未分组") === g.name);
+        lines.push(`  - name: ${g.name}`);
+        lines.push(`    type: ${mode}`);
+        lines.push(`    proxies: [${members.map((m) => m.name).join(", ")}]`);
+      }
+    } else {
+      lines.push(`  - name: ${importScope === "all" ? "Personal VPN" : importScope}`);
+      lines.push(`    type: ${mode}`);
+      lines.push(`    proxies: [${targetNodes.map((n) => n.name).join(", ")}]`);
+    }
+    const blob = new Blob([`${lines.join("\n")}\n`], { type: "text/yaml;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = importScope === "all" ? "pvm-mihomo-redacted.yaml" : `pvm-mihomo-${importScope}-redacted.yaml`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+    showToast(`已导出脱敏 Mihomo 配置（${scopeLabel}）`, "ok");
+  };
+
+  const handleOpenSubQr = async () => {
+    const targetNodes = getImportNodes();
+    if (!targetNodes.length) {
+      showToast("当前范围暂无节点可订阅", "warn");
+      return;
+    }
+    setSubClientKey(null);
+    setSubClientLabel("通用订阅");
+    let resolvedUrl: string;
+    try {
+      const started = await startLocalSubService(true, null);
+      resolvedUrl = started?.url || buildSubscriptionUrl(null);
+    } catch (err) {
+      showToast((err as Error)?.message || "启动本机订阅失败", "danger");
+      return;
+    }
+    const scopeLabel = importScope === "all" ? "全部分组" : `仅「${importScope}」`;
+    const summary = `${resolvedUrl}\n\n# 订阅范围: ${scopeLabel} (${targetNodes.length} 节点)\n# 兼容客户端: Clash Verge / FlClash / Clash Mi / Hiddify / Sing-box\n# 纳管节点: ${targetNodes
+      .map((n) => n.name)
+      .join(", ")}\n# 安全边界: 仅监听 127.0.0.1 临时令牌，私钥保持客户端本地密封`;
+    setQrModalData({
+      mode: "subscription",
+      title: translate(lang, "qrModal.subTitle", { scope: scopeLabel }),
+      paneLabel: translate(lang, "qrModal.subPaneLabel"),
+      paneBadge: translate(lang, "qrModal.subPaneBadge"),
+      downloadLabel: translate(lang, "qrModal.downloadYaml"),
+      copyLabel: translate(lang, "qrModal.copySub"),
+      seed: `sub|${resolvedUrl}`,
+      meta: `${scopeLabel} · ${subCountdown}s 有效 · ${targetNodes.length} 节点`,
+      text: summary,
+    });
+  };
+
+  const handleRefresh = async () => {
+    if (apiMode) {
+      try {
+        const snap = await apiJson<WorkspaceSnapshot>("/api/v1/workspace");
+        applyWorkspaceSnapshot(snap);
+        showToast(translate(lang, "toast.refreshed"), "accent");
+      } catch (err) {
+        showToast((err as Error)?.message || translate(lang, "toast.refreshFailed"), "danger");
+      }
+      return;
+    }
+    appendLog("INFO", "workspace", "已重新读取本地 SQLite 账本与密钥引用");
+    showToast(translate(lang, "toast.refreshedDemo"), "accent");
+  };
+
+  const runApiProbe = async (body: { node_id?: string; group?: string; speed_test: boolean }, label: string) => {
+    try {
+      const res = await apiJson<{
+        results?: ProbeNodeResult[];
+        failed_count?: number;
+        workspace?: WorkspaceSnapshot;
+      }>("/api/v1/nodes/probe", { method: "POST", body });
+      setProbingAll(false);
+      setProbingNodes({});
+      if (res.workspace) applyWorkspaceSnapshot(res.workspace);
+      const failed = (res.results || []).filter((r) => !r.ok);
+      if (failed.length > 0 || (res.failed_count ?? 0) > 0) {
+        const first = failed[0] || {};
+        showToast(`${first.node_id ? `${first.node_id} ` : ""}测速失败：${first.error || "代理端口未连通"}`, "warn");
+      } else {
+        showToast(`${label}完成`, "ok");
+      }
+    } catch (err) {
+      setProbingAll(false);
+      setProbingNodes({});
+      showToast((err as Error)?.message || "隔离测速失败", "danger");
+    }
+  };
+
+  const handleProbeAll = () => {
+    const scopedGroup = view === "nodes" && nodeGroupFilter !== "all" ? nodeGroupFilter : null;
+    const targets = scopedGroup
+      ? nodes.filter((n) => ((n.group || "").trim() || "未分组") === scopedGroup)
+      : nodes;
+    if (!targets.length || probingAll) return;
+    setProbingAll(true);
+    setProbingNodes(Object.fromEntries(targets.map((n) => [n.id, true])));
+    if (apiMode) {
+      void runApiProbe(
+        { group: scopedGroup || "all", speed_test: true },
+        scopedGroup ? `分组「${scopedGroup}」隔离测速` : "全部节点隔离测速"
+      );
+      return;
+    }
+    window.setTimeout(() => {
+      setNodes((prev) =>
+        prev.map((n, idx) =>
+          targets.some((t) => t.id === n.id)
+            ? {
+                ...n,
+                latencyMs: 46 + idx * 38 + Math.floor(Math.random() * 14),
+                bandwidthMbps: Number((490 - idx * 82 + Math.random() * 24).toFixed(1)),
+                exitIp: n.ip,
+                lastProbe: "刚刚",
+              }
+            : n
+        )
+      );
+      setProbingAll(false);
+      setProbingNodes({});
+      showToast(`${scopedGroup ? `分组「${scopedGroup}」` : "全部节点"}隔离测速完成`, "ok");
+    }, 800);
+  };
+
+  const handleProbeGroup = (groupName: string) => {
+    const targets = nodes.filter((n) => ((n.group || "").trim() || "未分组") === groupName);
+    if (!targets.length || probingAll) return;
+    setProbingAll(true);
+    setProbingNodes(Object.fromEntries(targets.map((n) => [n.id, true])));
+    if (apiMode) {
+      void runApiProbe({ group: groupName, speed_test: true }, `分组「${groupName}」隔离测速`);
+      return;
+    }
+    window.setTimeout(() => {
+      setNodes((prev) =>
+        prev.map((n, idx) =>
+          targets.some((t) => t.id === n.id)
+            ? {
+                ...n,
+                latencyMs: 46 + idx * 38 + Math.floor(Math.random() * 14),
+                bandwidthMbps: Number((490 - idx * 82 + Math.random() * 24).toFixed(1)),
+                exitIp: n.ip,
+                lastProbe: "刚刚",
+              }
+            : n
+        )
+      );
+      setProbingAll(false);
+      setProbingNodes({});
+      showToast(`分组「${groupName}」隔离测速完成`, "ok");
+    }, 800);
+  };
+
+  const handleProbeSingle = (nodeId: string) => {
+    const node = nodes.find((n) => n.id === nodeId);
+    if (!node || probingNodes[nodeId]) return;
+    setProbingNodes((prev) => ({ ...prev, [nodeId]: true }));
+    if (apiMode) {
+      void runApiProbe({ node_id: nodeId, speed_test: true }, `${node.name} 隔离测速`);
+      return;
+    }
+    window.setTimeout(() => {
+      const lat = node.id === "n-sg02" ? 51 : node.id === "n-jp03" ? 76 : 138;
+      const bw = node.id === "n-sg02" ? 504.6 : node.id === "n-jp03" ? 412.8 : 326.5;
+      setNodes((prev) =>
+        prev.map((n) => (n.id === nodeId ? { ...n, latencyMs: lat, bandwidthMbps: bw, exitIp: n.ip, lastProbe: "刚刚" } : n))
+      );
+      setProbingNodes((prev) => {
+        const next = { ...prev };
+        delete next[nodeId];
+        return next;
+      });
+      showToast(`${node.name} 测速 ${lat} ms`, "ok");
+    }, 650);
+  };
+
+  const handleObserveNode = async (nodeId: string) => {
+    const node = nodes.find((n) => n.id === nodeId);
+    if (!node || probingNodes[nodeId]) return;
+    setProbingNodes((prev) => ({ ...prev, [nodeId]: true }));
+    appendLog("INFO", "ssh", `正在通过 SSH 只读观测 ${node.name} (核对主机指纹与协议运行状态)...`);
+    if (apiMode) {
+      try {
+        const res = await apiJson<{ workspace?: WorkspaceSnapshot }>(
+          `/api/v1/nodes/${encodeURIComponent(nodeId)}/observe`,
+          {
+            method: "POST",
+            body: { identity_file: node.sshKeyPath || settings.sshKeyPath || "" },
+          }
+        );
+        if (res.workspace) applyWorkspaceSnapshot(res.workspace);
+        showToast(`${node.name} 只读观测完成`, "ok");
+      } catch (err) {
+        showToast((err as Error)?.message || "只读观测失败", "danger");
+      } finally {
+        setProbingNodes((prev) => {
+          const next = { ...prev };
+          delete next[nodeId];
+          return next;
+        });
+      }
+      return;
+    }
+    window.setTimeout(() => {
+      const unlocked = gateBlocked && (blockedNodeId === node.id || node.status === "blocked");
+      setNodes((prev) => prev.map((n) => (n.id === nodeId ? { ...n, status: "ok", lastObserved: "刚刚" } : n)));
+      if (unlocked) {
+        setGateBlocked(false);
+        setBlockedNodeId(null);
+        appendLog("OK", "gate", `${node.name} 只读复采完成：已核验远端实际状态，安全门禁恢复正常`);
+        showToast("复采完成，安全门禁已解锁", "ok");
+      } else {
+        appendLog("OK", "ssh", `${node.name} 观测完成（修订 ${formatRevision(node.revision)} 与期望一致）`);
+        showToast(`${node.name} 只读观测完成`, "ok");
+      }
+      setProbingNodes((prev) => {
+        const next = { ...prev };
+        delete next[nodeId];
+        return next;
+      });
+    }, 600);
+  };
+
+  const handleDeleteNode = async (nodeId: string) => {
+    const node = nodes.find((n) => n.id === nodeId);
+    if (!node) return;
+    if (
+      !window.confirm(
+        `确认从本机工作区移除节点「${node.name}」？\n（仅清理本地配置档案，不会自动修改或关闭远端 VPS 服务）`
+      )
+    ) {
+      return;
+    }
+    if (apiMode) {
+      try {
+        const res = await apiJson<{ workspace?: WorkspaceSnapshot }>(`/api/v1/nodes/${encodeURIComponent(nodeId)}`, {
+          method: "DELETE",
+          body: {},
+        });
+        if (selectedNodeId === nodeId) setSelectedNodeId(null);
+        if (res.workspace) applyWorkspaceSnapshot(res.workspace);
+        showToast(`已移除节点 ${node.name}`, "warn");
+      } catch (err) {
+        showToast((err as Error)?.message || "移除节点失败", "danger");
+      }
+      return;
+    }
+    setNodes((prev) => prev.filter((n) => n.id !== nodeId));
+    setPlans((prev) => prev.filter((p) => p.nodeId !== nodeId));
+    if (selectedNodeId === nodeId) setSelectedNodeId(null);
+    appendLog("WARN", "nodes", `已从工作区移除节点 ${node.name}`);
+    showToast(`已移除节点 ${node.name}`, "warn");
+  };
+
+  const handleCreatePlanForNode = async (nodeId: string) => {
+    if (gateBlocked) {
+      showToast("门禁处于暂停状态，请先执行只读复采", "warn");
+      return;
+    }
+    const node = nodes.find((n) => n.id === nodeId);
+    if (!node) return;
+    if (apiMode) {
+      try {
+        const res = await apiJson<{ plan?: { id?: string }; id?: string; workspace?: WorkspaceSnapshot }>(
+          `/api/v1/nodes/${encodeURIComponent(nodeId)}/plan`,
+          {
+            method: "POST",
+            body: { action: "install", identity_file: node.sshKeyPath || settings.sshKeyPath || "" },
+          }
+        );
+        if (res.workspace) applyWorkspaceSnapshot(res.workspace);
+        const planId = res.plan?.id || res.id || selectedPlanId;
+        setSelectedPlanId(planId);
+        setChangesTab("plans");
+        setView("changes");
+        showToast(`已生成计划 ${planId}，请核对摘要后批准`, "accent");
+      } catch (err) {
+        showToast((err as Error)?.message || "生成部署计划失败", "danger");
+      }
+      return;
+    }
+    const newId = `plan-${Date.now().toString().slice(-6)}`;
+    const nextRev = Number(node.revision || 1) + 1;
+    setPlans((prev) => [
+      {
+        id: newId,
+        nodeId: node.id,
+        nodeName: node.name,
+        action: node.status === "partial" ? "install" : "update",
+        risk: "R2",
+        status: "pending",
+        createdAt: nowTimeStr().slice(0, 5),
+        summary: `收敛节点配置至 r${nextRev} (${node.sourceCidr})`,
+        digest: "c9d8e7f6a5b4c3d2e1f009182736455463728190aabbccddeeff001122334455",
+        diffs: [
+          { field: "desired.revision", before: String(node.revision), after: String(nextRev) },
+          { field: "nft.udp_source", before: node.sourceCidr, after: node.sourceCidr },
+          { field: "nft.ipv4_snat", before: node.snat ? "enabled" : "disabled", after: node.snat ? "enabled" : "disabled" },
+        ],
+      },
+      ...prev,
+    ]);
+    setSelectedPlanId(newId);
+    setChangesTab("plans");
+    setView("changes");
+    appendLog("INFO", "reconcile", `已为 ${node.name} 生成待审批计划 ${newId}`);
+    showToast(`已生成计划 ${newId}，请核对摘要后批准`, "accent");
+  };
+
+  const handleSaveNode = async (data: NodeFormSubmit) => {
+    const resolvedHostKey =
+      data.hostKey || (demoMode ? "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISynthAutoNodeKey0001" : "");
+    if (apiMode) {
+      try {
+        if (data.editingNodeId) {
+          const res = await apiJson<{ remote_changed?: boolean; workspace?: WorkspaceSnapshot }>(
+            `/api/v1/nodes/${encodeURIComponent(data.editingNodeId)}`,
+            {
+              method: "PATCH",
+              body: {
+                ip: data.ip,
+                port: data.port,
+                sshUser: data.sshUser,
+                sshPort: data.sshPort,
+                sshAuthMode: data.sshAuthMode,
+                sshKeyPath: data.sshKeyPath,
+                sshPassword: data.sshPassword || undefined,
+                sni: data.sni,
+                provider: data.provider,
+                region: data.region,
+                group: data.group,
+                sourceCidr: data.sourceCidr,
+                snat: data.snat,
+                hostKey: resolvedHostKey || undefined,
+                hostFp: data.hostFp,
+              },
+            }
+          );
+          setNodeModalOpen(false);
+          setView("nodes");
+          if (res.workspace) applyWorkspaceSnapshot(res.workspace);
+          showToast(res.remote_changed ? "节点配置已更新" : "已保存节点配置", "ok");
+        } else {
+          const res = await apiJson<{ node?: { id?: string }; workspace?: WorkspaceSnapshot }>("/api/v1/nodes", {
+            method: "POST",
+            body: {
+              name: data.name,
+              ip: data.ip,
+              protocol: data.protocol,
+              port: data.port,
+              sshUser: data.sshUser,
+              sshPort: data.sshPort,
+              sshAuthMode: data.sshAuthMode,
+              sshKeyPath: data.sshKeyPath || undefined,
+              sshPassword: data.sshPassword || undefined,
+              sni: data.sni,
+              provider: data.provider,
+              region: data.region,
+              group: data.group,
+              sourceCidr: data.sourceCidr,
+              snat: data.snat,
+              hostKey: resolvedHostKey || undefined,
+              fetch_host_key: !resolvedHostKey,
+            },
+          });
+          setNodeModalOpen(false);
+          setView("nodes");
+          if (res.node?.id) setSelectedNodeId(res.node.id);
+          if (res.workspace) applyWorkspaceSnapshot(res.workspace);
+          showToast(`已登记节点 ${data.name}（分组「${data.group}」）`, "ok");
+        }
+      } catch (err) {
+        showToast((err as Error)?.message || "保存节点失败", "danger");
+      }
+      return;
+    }
+
+    if (data.editingNodeId) {
+      setNodes((prev) =>
+        prev.map((n) =>
+          n.id === data.editingNodeId
+            ? {
+                ...n,
+                ip: data.ip,
+                port: data.port,
+                sshUser: data.sshUser,
+                sshPort: data.sshPort,
+                sshAuthMode: data.sshAuthMode,
+                sshKeyPath: data.sshKeyPath,
+                hasSshPassword: data.sshAuthMode === "password",
+                sni: data.sni,
+                provider: data.provider,
+                region: data.region,
+                group: data.group,
+                sourceCidr: data.sourceCidr,
+                hostKey: resolvedHostKey,
+                hostFp: data.hostFp,
+                snat: data.snat,
+              }
+            : n
+        )
+      );
+      showToast(`节点 ${data.name} 已保存`, "ok");
+    } else {
+      const idx = nodes.length + 1;
+      const newId = `n-${Date.now().toString().slice(-5)}`;
+      const newNode: NodeItem = {
+        id: newId,
+        name: data.name,
+        protocol: data.protocol,
+        sni: data.sni,
+        provider: data.provider,
+        region: data.region,
+        group: data.group,
+        ip: data.ip,
+        port: data.port,
+        sshUser: data.sshUser,
+        sshPort: data.sshPort,
+        sshAuthMode: data.sshAuthMode,
+        sshKeyPath: data.sshKeyPath,
+        hasSshPassword: data.sshAuthMode === "password",
+        subnet: data.protocol === "wireguard" ? `10.20${5 + idx}.0.0/24` : "",
+        sourceCidr: data.sourceCidr,
+        snat: data.snat,
+        status: "partial",
+        latencyMs: null,
+        bandwidthMbps: null,
+        exitIp: "未测速",
+        revision: 1,
+        hostKey: resolvedHostKey,
+        hostFp: data.hostFp,
+        wgPub: data.protocol === "wireguard" ? `NewNodeSynthPubKey0000000000000000000000${idx}=` : "",
+        lastProbe: "未测速",
+        lastObserved: "尚未观测",
+      };
+      setNodes((prev) => [...prev, newNode]);
+      setSelectedNodeId(newId);
+      appendLog(
+        "OK",
+        "nodes",
+        `已登记新节点 ${data.name}（${getProtocolMeta(data.protocol).full} · 分组「${data.group}」· ${data.ip}:${data.port}）`
+      );
+      showToast(`已登记节点 ${data.name}（分组「${data.group}」）`, "ok");
+    }
+    setNodeModalOpen(false);
+    setView("nodes");
+  };
+
+  const handleApproveExecute = async (planId: string) => {
+    if (gateBlocked) {
+      showToast("安全门禁已暂停，必须先只读复采解锁", "warn");
+      return;
+    }
+    const plan = plans.find((p) => p.id === planId);
+    if (!plan || plan.status !== "pending" || applyingPlanId) return;
+    setApplyingPlanId(planId);
+    appendLog("INFO", "reconcile", `核验计划摘要 ${(plan.digest || plan.id).slice(0, 12)}... 并开始安全执行`);
+
+    if (apiMode) {
+      try {
+        const targetDigest = plan.digest || plan.id;
+        const planNode = nodes.find((n) => n.id === plan.nodeId);
+        const res = await apiJson<{ status?: string; workspace?: WorkspaceSnapshot }>(
+          `/api/v1/plans/${encodeURIComponent(targetDigest)}/approve-execute`,
+          {
+            method: "POST",
+            body: { identity_file: planNode?.sshKeyPath || settings.sshKeyPath || "" },
+          }
+        );
+        setApplyingPlanId(null);
+        if (res.workspace) applyWorkspaceSnapshot(res.workspace);
+        if (res.status === "rolled_back") {
+          showToast(`计划 ${plan.id} 未通过验证，已安全回滚至基线`, "warn");
+        } else {
+          showToast(`计划 ${plan.id} 已批准并收敛`, "ok");
+        }
+      } catch (err) {
+        setApplyingPlanId(null);
+        try {
+          const snap = await apiJson<WorkspaceSnapshot>("/api/v1/workspace");
+          applyWorkspaceSnapshot(snap);
+        } catch {
+          // ignore
+        }
+        showToast((err as Error)?.message || "计划执行失败", "danger");
+      }
+      return;
+    }
+
+    window.setTimeout(() => {
+      setApplyingPlanId(null);
+      setPlans((prev) => prev.map((p) => (p.id === planId ? { ...p, status: "applied" } : p)));
+      setConvergedCount((c) => c + 1);
+      setGeneration((g) => g + 1);
+      setNodes((prev) =>
+        prev.map((n) =>
+          n.id === plan.nodeId
+            ? {
+                ...n,
+                status: plan.action === "destroy" ? "partial" : "ok",
+                revision: plan.action === "destroy" ? n.revision : Number(n.revision || 1) + 1,
+                lastObserved: plan.action === "destroy" ? "待下线确认" : "刚刚收敛",
+              }
+            : n
+        )
+      );
+      showToast(`计划 ${plan.id} 已批准并收敛`, "ok");
+    }, 900);
+  };
+
+  const handlePatchSettings = async (patch: Partial<AppSettings>, toastKey?: string) => {
+    setSettings((prev) => ({ ...prev, ...patch }));
+    if (apiMode) {
+      try {
+        const res = await apiJson<{ workspace?: WorkspaceSnapshot; settings?: Partial<AppSettings> }>(
+          "/api/v1/settings",
+          { method: "POST", body: patch }
+        );
+        if (res.workspace) applyWorkspaceSnapshot(res.workspace);
+        else if (res.settings) setSettings((prev) => ({ ...prev, ...res.settings }));
+        if (toastKey) showToast(translate(lang, toastKey), "ok");
+      } catch (err) {
+        showToast((err as Error)?.message || translate(lang, "settings.saveFailed"), "danger");
+      }
+      return;
+    }
+    if (subActive && patch.subTtl !== undefined) {
+      setSubCountdown(patch.subTtl);
+    }
+    if (toastKey) showToast(translate(lang, toastKey), "ok");
+  };
+
+  const handleGenerateSshKey = async () => {
+    try {
+      let res: {
+        private_key_path?: string;
+        created?: boolean;
+        auth_command?: string;
+        workspace?: WorkspaceSnapshot;
+      };
+      if (apiMode) {
+        res = await apiJson("/api/v1/settings/generate-ssh-key", { method: "POST", body: {} });
+        if (res.workspace) applyWorkspaceSnapshot(res.workspace);
+      } else {
+        const pub = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISynthDemoOperatorKey0000000000000001 personal-vpn-manager";
+        res = {
+          private_key_path: "~/.ssh/pvm_ed25519",
+          created: true,
+          auth_command: `sudo sh -c 'id -u pvm >/dev/null 2>&1 || useradd -m -s /bin/bash pvm; mkdir -p /home/pvm/.ssh && chmod 700 /home/pvm/.ssh && (grep -qxF "${pub}" /home/pvm/.ssh/authorized_keys 2>/dev/null || echo "${pub}" >> /home/pvm/.ssh/authorized_keys) && chmod 600 /home/pvm/.ssh/authorized_keys && chown -R pvm:pvm /home/pvm/.ssh && echo "pvm ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/pvm && chmod 440 /etc/sudoers.d/pvm && visudo -cf /etc/sudoers.d/pvm >/dev/null && echo PVM_SSH_READY:pvm'`,
+        };
+        setSettings((prev) => ({ ...prev, sshKeyPath: res.private_key_path || prev.sshKeyPath }));
+      }
+      setCachedAuthCommand(res.auth_command || "");
+      showToast(translate(lang, res.created ? "toast.sshKeyCreated" : "toast.sshKeyReused"), "ok");
+    } catch (err) {
+      showToast((err as Error)?.message || translate(lang, "toast.sshKeyFailed"), "danger");
+    }
+  };
+
+  const handleDownloadUpdate = async () => {
+    const res = updateState.result;
+    if (!res?.asset_url || !res.asset_name || updateState.downloading) return;
+    setUpdateState((prev) => ({ ...prev, downloading: true }));
+    try {
+      const dl = apiMode
+        ? await apiJson<{ ok: boolean; file_path: string; sha256?: string; verified?: boolean }>(
+            "/api/v1/updates/download",
+            {
+              method: "POST",
+              body: { asset_url: res.asset_url, sha256_url: res.sha256_url || "", file_name: res.asset_name },
+            }
+          )
+        : { ok: true, file_path: `C:\\Temp\\pvm-updates\\${res.asset_name}`, sha256: "demo000000000000", verified: true };
+      setUpdateState((prev) => ({ ...prev, downloading: false, downloaded: dl }));
+      showToast(translate(lang, "toast.downloadSuccess"), "ok");
+    } catch (err) {
+      setUpdateState((prev) => ({ ...prev, downloading: false }));
+      showToast((err as Error)?.message || translate(lang, "toast.downloadFailed"), "danger");
+    }
+  };
+
+  const handleLaunchInstaller = async () => {
+    const fp = updateState.downloaded?.file_path;
+    if (!fp) return;
+    try {
+      if (apiMode) {
+        await apiJson("/api/v1/updates/open-file", { method: "POST", body: { file_path: fp } });
+      }
+      showToast(translate(lang, "toast.installerLaunched"), "ok");
+    } catch (err) {
+      showToast((err as Error)?.message || translate(lang, "toast.openUrlFailed"), "danger");
+    }
+  };
+
+  const openExternalUrl = async (url: string) => {
+    try {
+      if (apiMode) {
+        await apiJson("/api/v1/updates/open-url", { method: "POST", body: { url } });
+      } else {
+        window.open(url, "_blank", "noopener");
+      }
+    } catch (err) {
+      showToast((err as Error)?.message || translate(lang, "toast.openUrlFailed"), "danger");
+    }
+  };
+
+  const handleStartDragging = (e: React.MouseEvent) => {
+    if (e.button !== 0 || e.detail !== 1) return;
+    if ((e.target as HTMLElement).closest("button, a, input, select, textarea, [role='menu']")) return;
+    if (windowBridge) {
+      e.stopPropagation();
+      windowBridge.startDragging().catch(() => {});
+    }
+  };
+
+  const pendingCount = plans.filter((p) => p.status === "pending").length;
+  const activeDrawerNode = view === "nodes" ? nodes.find((n) => n.id === selectedNodeId) || null : null;
+  const editingNode = editingNodeId ? nodes.find((n) => n.id === editingNodeId) || null : null;
+
+  return (
+    <div className="h-screen w-screen overflow-hidden m-0 p-0">
+      <div className="app-window w-full h-full min-w-0 overflow-hidden flex relative">
+        <Sidebar
+          activeView={view}
+          collapsed={sidebarCollapsed}
+          isMac={isMac}
+          nodeCount={nodes.length}
+          deviceCount={devices.length}
+          pendingCount={pendingCount}
+          gateBlocked={gateBlocked}
+          logOpen={logOpen}
+          hasUpdate={Boolean(updateState.result?.has_update)}
+          lang={lang}
+          onSelectView={setView}
+          onToggleLogs={() => setLogOpen((v) => !v)}
+          onOpenSettings={() => setSettingsOpen(true)}
+          onStartDragging={handleStartDragging}
+        />
+
+        <div className="main-canvas flex-1 flex flex-col min-w-0 relative my-2 mr-2 rounded-2xl overflow-hidden">
+          <Toolbar
+            view={view}
+            gateBlocked={gateBlocked}
+            nodes={nodes}
+            probingAll={probingAll}
+            subActive={subActive}
+            importScope={importScope}
+            showWindowControls={showWindowControls}
+            isMaximized={isMaximized}
+            lang={lang}
+            onToggleSidebar={() => {
+              setSidebarCollapsed((prev) => {
+                const next = !prev;
+                try {
+                  localStorage.setItem("pvm_sidebar_collapsed", next ? "1" : "0");
+                } catch {
+                  // ignore
+                }
+                return next;
+              });
+            }}
+            onRefresh={() => void handleRefresh()}
+            onProbeAll={handleProbeAll}
+            onContextAdd={() => {
+              if (view === "devices") {
+                if (!nodes.length) {
+                  showToast("请先至少登记一个节点再创建设备", "warn");
+                  setEditingNodeId(null);
+                  setNodeModalOpen(true);
+                } else {
+                  setDeviceModalOpen(true);
+                }
+              } else {
+                setEditingNodeId(null);
+                setNodeModalOpen(true);
+              }
+            }}
+            onToggleSubBanner={() => handleToggleSubBanner()}
+            onChangeImportScope={(scope) => {
+              setImportScope(scope || "all");
+              appendLog("INFO", "import", `已切换订阅导入范围：${scope === "all" ? "全部节点" : `仅「${scope}」`}`);
+              prewarmLocalSub();
+            }}
+            onOpenSubQr={() => void handleOpenSubQr()}
+            onCopySubUrl={() => void handleCopyImportSubUrl()}
+            onImportToClient={(key) => void handleImportToClient(key)}
+            onExportClash={() => void handleExportClash()}
+            onPrewarmSub={prewarmLocalSub}
+            onWinMinimize={() => windowBridge?.minimize().catch(() => {})}
+            onWinToggleMaximize={() => windowBridge?.toggleMaximize().catch(() => {})}
+            onWinClose={() => windowBridge?.close().catch(() => {})}
+            onStartDragging={handleStartDragging}
+          />
+
+          <SubBanner
+            open={subOpen}
+            clientLabel={subClientLabel}
+            subUrl={buildSubscriptionUrl(subClientKey)}
+            countdown={subCountdown}
+            remainingHits={subRemainingHits}
+            lang={lang}
+            onCopy={handleCopySubUrl}
+            onClose={() => handleToggleSubBanner(false)}
+          />
+
+          <div className="flex-1 flex min-h-0 min-w-0 overflow-hidden">
+            <main className="flex-1 min-w-0 overflow-y-auto px-6 py-6 space-y-5">
+              {!hydrated ? (
+                <WorkspaceSkeleton />
+              ) : view === "workspace" ? (
+                <WorkspaceView
+                  nodes={nodes}
+                  devices={devices}
+                  plans={plans}
+                  convergedCount={convergedCount}
+                  gateBlocked={gateBlocked}
+                  blockedNodeId={blockedNodeId}
+                  lang={lang}
+                  onJumpToBlockedNode={() => {
+                    if (blockedNodeId) setSelectedNodeId(blockedNodeId);
+                    setView("nodes");
+                  }}
+                  onJumpToPlan={(planId) => {
+                    setSelectedPlanId(planId);
+                    setChangesTab("plans");
+                    setView("changes");
+                  }}
+                  onViewAllChanges={() => setView("changes")}
+                  onAddNode={() => {
+                    setEditingNodeId(null);
+                    setNodeModalOpen(true);
+                  }}
+                />
+              ) : view === "nodes" ? (
+                <NodesView
+                  nodes={nodes}
+                  selectedNodeId={selectedNodeId}
+                  probingNodes={probingNodes}
+                  probingAll={probingAll}
+                  query={nodeQuery}
+                  classifyBy={nodeClassifyBy}
+                  groupFilter={nodeGroupFilter}
+                  regionFilter={nodeRegionFilter}
+                  lang={lang}
+                  onQueryChange={setNodeQuery}
+                  onClassifyByChange={setNodeClassifyBy}
+                  onGroupFilterChange={setNodeGroupFilter}
+                  onRegionFilterChange={setNodeRegionFilter}
+                  onSelectNode={(id) => setSelectedNodeId((prev) => (prev === id ? null : id))}
+                  onProbeSingle={handleProbeSingle}
+                  onProbeGroup={handleProbeGroup}
+                  onProbeAll={handleProbeAll}
+                  onOpenNodeModal={(id) => {
+                    setEditingNodeId(id);
+                    setNodeModalOpen(true);
+                  }}
+                />
+              ) : view === "devices" ? (
+                <DevicesView
+                  devices={devices}
+                  nodes={nodes}
+                  lang={lang}
+                  onAddDevice={() => setDeviceModalOpen(true)}
+                  onAddNode={() => {
+                    setEditingNodeId(null);
+                    setNodeModalOpen(true);
+                  }}
+                  onOpenQr={(deviceId) => {
+                    const device = devices.find((d) => d.id === deviceId);
+                    if (!device) return;
+                    const node = nodes.find((n) => n.id === device.nodeId);
+                    const endpoint = node ? `${node.ip}:${node.port}` : "198.51.100.14:51820";
+                    const peerKey = node ? node.wgPub : "SynthServerPubKey00000000000000000000000000=";
+                    const conf = `[Interface]\n# Device: ${device.name}\nPrivateKey = <CLIENT_PRIVATE_KEY_SEALED_IN_DEVICE>\nAddress = ${device.tunnelIp}\nDNS = 1.1.1.1\n\n[Peer]\nPublicKey = ${peerKey}\nEndpoint = ${endpoint}\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 25`;
+                    setQrModalData({
+                      mode: "device",
+                      title: translate(lang, "qrModal.deviceTitle", { name: device.name }),
+                      paneLabel: translate(lang, "qrModal.paneLabel"),
+                      paneBadge: translate(lang, "qrModal.paneBadge"),
+                      downloadLabel: translate(lang, "qrModal.downloadConf"),
+                      copyLabel: translate(lang, "qrModal.copyConf"),
+                      seed: `${device.id}|${device.pubKey}|${device.tunnelIp}`,
+                      meta: `${device.tunnelIp} · ${node ? node.name : ""}`,
+                      text: conf,
+                      deviceSlug: device.name.toLowerCase().replace(/[^a-z0-9-]+/g, "-"),
+                    });
+                  }}
+                  onRotateKey={(deviceId) => {
+                    const device = devices.find((d) => d.id === deviceId);
+                    if (!device || device.status === "revoked") return;
+                    setDevices((prev) =>
+                      prev.map((d) =>
+                        d.id === deviceId
+                          ? { ...d, pubKey: `RotatedSynthKey${Math.floor(1000 + Math.random() * 8999)}00000000000000000000=` }
+                          : d
+                      )
+                    );
+                    appendLog("OK", "keys", `已轮换设备 ${device.name} 公钥指纹（私钥仍在端侧生成，不落盘）`);
+                    showToast(`${device.name} 密钥已轮换`, "ok");
+                  }}
+                  onRevokeDevice={(deviceId) => {
+                    const device = devices.find((d) => d.id === deviceId);
+                    if (!device || device.status === "revoked") return;
+                    setDevices((prev) =>
+                      prev.map((d) => (d.id === deviceId ? { ...d, status: "revoked", lastHandshake: "已吊销" } : d))
+                    );
+                    appendLog("WARN", "devices", `已吊销设备 ${device.name} (${device.tunnelIp}) 对端授权`);
+                    showToast(`已吊销设备 ${device.name}`, "warn");
+                  }}
+                />
+              ) : view === "changes" ? (
+                <ChangesView
+                  tab={changesTab}
+                  plans={plans}
+                  selectedPlanId={selectedPlanId}
+                  applyingPlanId={applyingPlanId}
+                  migration={migration}
+                  gateBlocked={gateBlocked}
+                  hasNodes={nodes.length > 0}
+                  lang={lang}
+                  onSwitchTab={setChangesTab}
+                  onSelectPlan={setSelectedPlanId}
+                  onCopyDigest={(digest) => {
+                    navigator.clipboard?.writeText(digest).catch(() => {});
+                    showToast("已复制计划 SHA-256 摘要", "ok");
+                  }}
+                  onCancelPlan={(planId) => {
+                    const p = plans.find((x) => x.id === planId);
+                    if (!p || p.status !== "pending") return;
+                    setPlans((prev) => prev.map((x) => (x.id === planId ? { ...x, status: "cancelled" } : x)));
+                    appendLog("WARN", "reconcile", `已取消待审批计划 ${p.id} (${p.nodeName})`);
+                    showToast(`已取消计划 ${p.id}`, "warn");
+                  }}
+                  onApproveExecute={(planId) => void handleApproveExecute(planId)}
+                  onAdvanceMigration={() => {
+                    setMigration((prev) => {
+                      if (!prev || prev.rolledBack || prev.step >= 4) return prev;
+                      const nextStep = prev.step + 1;
+                      if (nextStep === 4) {
+                        appendLog("OK", "migration", `迁移完成人工实连签收，${prev.sourceName} 已进入旧节点留存期 (ADR-007)`);
+                        showToast("实连签收通过，进入旧节点留存期", "ok");
+                        return { ...prev, step: 4, retentionStartedAt: nowTimeStr() };
+                      }
+                      appendLog("INFO", "migration", `迁移门禁推进至步骤 ${nextStep}/4: ${prev.steps[nextStep - 1]}`);
+                      showToast(`已确认推进至：${prev.steps[nextStep - 1]}`, "accent");
+                      return { ...prev, step: nextStep };
+                    });
+                  }}
+                  onRollbackMigration={() => {
+                    setMigration((prev) => {
+                      if (!prev) return prev;
+                      appendLog("WARN", "migration", `操作员触发人工回滚，流量路径保持指向旧节点 ${prev.sourceName}`);
+                      showToast("已触发回滚，保持旧节点路径", "warn");
+                      return { ...prev, rolledBack: true, step: 1 };
+                    });
+                  }}
+                  onCreateDestroyPlan={() => {
+                    if (!migration || migration.step < 4) return;
+                    const newId = `plan-destroy-${Date.now().toString().slice(-4)}`;
+                    setPlans((prev) => [
+                      {
+                        id: newId,
+                        nodeId: migration.sourceNodeId,
+                        nodeName: migration.sourceName,
+                        action: "destroy",
+                        risk: "R2",
+                        status: "pending",
+                        createdAt: nowTimeStr().slice(0, 5),
+                        summary: `留存期结束：独立销毁旧节点 ${migration.sourceName}`,
+                        digest: "e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5",
+                        diffs: [
+                          {
+                            field: "resource.identity",
+                            before: `${migration.sourceName} (${migration.sourceNodeId})`,
+                            after: "(destroy after 2nd confirm)",
+                          },
+                          { field: "wg0.service", before: "standby (retention)", after: "stopped & purged" },
+                          { field: "dns.route", before: migration.targetName, after: `${migration.targetName} (unchanged)` },
+                        ],
+                      },
+                      ...prev,
+                    ]);
+                    setMigration((prev) => (prev ? { ...prev, destroyPlanId: newId } : prev));
+                    setSelectedPlanId(newId);
+                    setChangesTab("plans");
+                    showToast(`已生成独立销毁计划 ${newId}`, "accent");
+                  }}
+                  onAddNode={() => {
+                    setEditingNodeId(null);
+                    setNodeModalOpen(true);
+                  }}
+                />
+              ) : (
+                <BackupsView
+                  backups={backups}
+                  generation={generation}
+                  isMac={isMac}
+                  lang={lang}
+                  onCreateBackup={() => {
+                    const nextGen = generation + 1;
+                    setGeneration(nextGen);
+                    const bk: BackupItem = {
+                      id: `bk-${String(nextGen).padStart(3, "0")}`,
+                      filename: `pvm-ws-gen${nextGen}-20261124.tar.age`,
+                      createdAt: nowTimeStr().slice(0, 5),
+                      size: "49.1 KB",
+                      generation: nextGen,
+                      sigStatus: "verified",
+                      digest: "b2c3d4e5f6a708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091",
+                      verifiedAt: "刚刚",
+                    };
+                    setBackups((prev) => [bk, ...prev]);
+                    appendLog("OK", "backup", `已生成 age 加密归档并完成独立 Ed25519 签名：${bk.filename}`);
+                    showToast(`已生成加密归档 ${bk.filename}`, "ok");
+                  }}
+                  onVerifyBackup={(id) => {
+                    const bk = backups.find((b) => b.id === id);
+                    if (!bk) return;
+                    setBackups((prev) =>
+                      prev.map((b) => (b.id === id ? { ...b, sigStatus: "verified", verifiedAt: "刚刚" } : b))
+                    );
+                    appendLog("OK", "backup", `隔离校验通过：${bk.filename} SHA-256 与 Ed25519 签名一致`);
+                    showToast("归档签名与完整性验证通过", "ok");
+                  }}
+                  onDryRunRestore={(id) => {
+                    const bk = backups.find((b) => b.id === id);
+                    if (!bk) return;
+                    appendLog("INFO", "recovery", `已在沙箱目录演练恢复 ${bk.filename} (G${bk.generation})`);
+                    showToast("沙箱恢复演练通过（未修改当前库）", "accent");
+                  }}
+                />
+              )}
+            </main>
+
+            <NodeDrawer
+              node={activeDrawerNode}
+              devices={devices}
+              isProbing={activeDrawerNode ? Boolean(probingNodes[activeDrawerNode.id]) : false}
+              gateBlocked={gateBlocked}
+              lang={lang}
+              onClose={() => setSelectedNodeId(null)}
+              onObserve={(id) => void handleObserveNode(id)}
+              onProbe={handleProbeSingle}
+              onOpenLogs={(id) => {
+                const n = nodes.find((x) => x.id === id);
+                if (n) appendLog("INFO", "inspector", `聚焦节点 ${n.name} (${n.ip}) 实时遥测流`);
+                setLogOpen(true);
+              }}
+              onDelete={(id) => void handleDeleteNode(id)}
+              onCreatePlan={(id) => void handleCreatePlanForNode(id)}
+            />
+          </div>
+
+          <LogDrawer
+            open={logOpen}
+            logs={logs}
+            lang={lang}
+            onClear={() => {
+              setLogs([]);
+              showToast(translate(lang, "logs.cleared"), "accent");
+            }}
+            onClose={() => setLogOpen(false)}
+          />
+
+          <ToastHost toast={toast} />
+        </div>
+
+        <NodeModal
+          open={nodeModalOpen}
+          editingNode={editingNode}
+          nodes={nodes}
+          customGroups={customGroups}
+          defaultGroup={view === "nodes" && nodeClassifyBy !== "region" && nodeGroupFilter !== "all" ? nodeGroupFilter : ""}
+          apiMode={apiMode}
+          cachedAuthCommand={cachedAuthCommand}
+          lang={lang}
+          onCacheAuthCommand={(cmd, kp) => {
+            setCachedAuthCommand(cmd);
+            if (kp) setSettings((prev) => ({ ...prev, sshKeyPath: kp }));
+          }}
+          onAddCustomGroup={(grp) => setCustomGroups((prev) => (prev.includes(grp) ? prev : [...prev, grp]))}
+          onToast={showToast}
+          onLog={appendLog}
+          onClose={() => setNodeModalOpen(false)}
+          onSave={handleSaveNode}
+        />
+
+        <DeviceModal
+          open={deviceModalOpen}
+          nodes={nodes}
+          devices={devices}
+          selectedNodeId={selectedNodeId}
+          lang={lang}
+          onClose={() => setDeviceModalOpen(false)}
+          onSave={(d) => {
+            const dev: DeviceItem = {
+              id: `d-${Date.now().toString().slice(-5)}`,
+              name: d.name,
+              platform: d.platform,
+              nodeId: d.nodeId,
+              tunnelIp: d.tunnelIp,
+              status: "offline",
+              lastHandshake: "尚未连接",
+              pubKey: `DevSynthPubKey${Date.now().toString().slice(-6)}0000000000000000000000=`,
+            };
+            setDevices((prev) => [...prev, dev]);
+            setDeviceModalOpen(false);
+            setView("devices");
+            appendLog("OK", "devices", `已新增设备 ${d.name} · 分配隧道 IP ${d.tunnelIp}`);
+            showToast(`已创建设备 ${d.name} (${d.tunnelIp})`, "ok");
+          }}
+        />
+
+        <QrModal
+          data={qrModalData}
+          lang={lang}
+          onClose={() => setQrModalData(null)}
+          onCopy={() => {
+            if (!qrModalData) return;
+            if (qrModalData.mode === "subscription") {
+              handleCopySubUrl();
+              return;
+            }
+            navigator.clipboard?.writeText(qrModalData.text).catch(() => {});
+            showToast("已复制脱敏 WireGuard 配置", "ok");
+          }}
+          onDownload={() => {
+            if (!qrModalData) return;
+            if (qrModalData.mode === "subscription") {
+              void handleExportClash();
+              return;
+            }
+            const blob = new Blob([`${qrModalData.text}\n`], { type: "text/plain;charset=utf-8" });
+            const a = document.createElement("a");
+            a.href = URL.createObjectURL(blob);
+            a.download = `pvm-${qrModalData.deviceSlug || "device"}-redacted.conf`;
+            a.click();
+            URL.revokeObjectURL(a.href);
+            showToast("已下载脱敏 .conf 配置模板", "ok");
+          }}
+        />
+
+        <SettingsModal
+          open={settingsOpen}
+          tab={settingsTab}
+          settings={settings}
+          updateState={updateState}
+          cachedAuthCommand={cachedAuthCommand}
+          lang={lang}
+          onSwitchTab={setSettingsTab}
+          onPatchSettings={(patch, toastKey) => void handlePatchSettings(patch, toastKey)}
+          onGenerateSshKey={handleGenerateSshKey}
+          onCheckUpdates={checkForUpdates}
+          onDownloadUpdate={handleDownloadUpdate}
+          onLaunchInstaller={handleLaunchInstaller}
+          onOpenProjectRepo={() => openExternalUrl(`https://github.com/${(settings.updateRepo || "Lysander-Lee/kestrel-crossing").trim()}`)}
+          onOpenReleasePage={() =>
+            openExternalUrl(
+              updateState.result?.release_url ||
+                `https://github.com/${(settings.updateRepo || "Lysander-Lee/kestrel-crossing").trim()}/releases`
+            )
+          }
+          onToast={showToast}
+          onClose={() => setSettingsOpen(false)}
+        />
+      </div>
+    </div>
+  );
+}

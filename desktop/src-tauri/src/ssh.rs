@@ -2,14 +2,22 @@ use crate::remote_scripts::{SINGBOX_AGENT_PY, WIREGUARD_AGENT_PY};
 use crate::secrets::{LocalSecretStore, SecretRef};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
+use rand::rngs::OsRng;
+use rand::RngCore;
+use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
+use russh::keys::ssh_key::private::Ed25519Keypair;
+use russh::keys::ssh_key::{Algorithm, LineEnding};
+use russh::keys::{load_secret_key, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+use russh::{ChannelMsg, Disconnect, MethodKind, Preferred};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::io::Write;
+use std::borrow::Cow;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use uuid::Uuid;
-use zeroize::Zeroizing;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone)]
 pub enum SshAuth {
@@ -18,6 +26,9 @@ pub enum SshAuth {
 }
 
 const REMOTE_BOOTSTRAP: &str = "python3 -c \"import base64,io,json,sys;r=sys.stdin.buffer.read();s=r.decode('utf-8','replace');p=json.loads(s) if r==s.encode('utf-8') else sys.exit('PVM_STDIN_HEX:'+r[:16].hex());a=base64.b64decode(p['agent']);c=a.decode('utf-8','replace');a==c.encode('utf-8') or sys.exit('PVM_AGENT_HEX:'+a[:16].hex()+':'+p['agent'][:16]);sys.stdin=io.StringIO(json.dumps(p['request']));exec(compile(c,'pvm-remote-agent','exec'),{'__name__':'__main__'})\"";
+
+const SSH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const SSH_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
 fn agent_bytes_for(protocol: &str) -> &'static [u8] {
     if protocol == "wireguard" {
@@ -143,57 +154,6 @@ pub fn resolve_node_ssh_auth(
     }
 }
 
-fn configure_ssh_auth(cmd: &mut Command, auth: &SshAuth, tmp_dir: &Path) -> Result<(), String> {
-    match auth {
-        SshAuth::Key(identity_file) => {
-            cmd.args([
-                "-i",
-                &identity_file.to_string_lossy(),
-                "-o",
-                "IdentitiesOnly=yes",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "PasswordAuthentication=no",
-            ]);
-        }
-        SshAuth::Password(password) => {
-            let askpass_path = if cfg!(windows) {
-                let p = tmp_dir.join("askpass.cmd");
-                std::fs::write(
-                    &p,
-                    "@echo off\r\npowershell -NoProfile -NonInteractive -Command \"[Console]::Out.Write($env:PVM_SSH_PASS)\"\r\n",
-                )
-                .map_err(|e| format!("write askpass helper failed: {e}"))?;
-                p
-            } else {
-                let p = tmp_dir.join("askpass.sh");
-                std::fs::write(&p, "#!/bin/sh\nprintf '%s\\n' \"$PVM_SSH_PASS\"\n")
-                    .map_err(|e| format!("write askpass helper failed: {e}"))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700));
-                }
-                p
-            };
-            cmd.args([
-                "-o",
-                "PubkeyAuthentication=no",
-                "-o",
-                "PreferredAuthentications=password,keyboard-interactive",
-                "-o",
-                "NumberOfPasswordPrompts=1",
-            ]);
-            cmd.env("SSH_ASKPASS", &askpass_path);
-            cmd.env("SSH_ASKPASS_REQUIRE", "force");
-            cmd.env("DISPLAY", "pvm");
-            cmd.env("PVM_SSH_PASS", password.as_str());
-        }
-    }
-    Ok(())
-}
-
 fn validate_endpoint(endpoint: &str) -> Result<String, String> {
     let trimmed = endpoint.trim();
     if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.chars().any(char::is_whitespace) {
@@ -236,12 +196,89 @@ fn parse_ed25519_host_key(host_key: &str) -> Result<String, String> {
     Ok(format!("{alg} {body}"))
 }
 
-fn ssh_binary(name: &str) -> String {
-    if cfg!(windows) {
-        format!("{name}.exe")
-    } else {
-        name.to_string()
+pub fn fingerprint_for_host_key(host_key: &str) -> String {
+    let body = host_key.split_whitespace().nth(1).unwrap_or("");
+    if let Ok(raw) = STANDARD.decode(body) {
+        let digest = Sha256::digest(&raw);
+        let b64 = STANDARD.encode(digest);
+        return format!("SHA256:{}", b64.trim_end_matches('='));
     }
+    String::new()
+}
+
+fn format_bare_ed25519_key(key: &PublicKey) -> Option<(String, String)> {
+    if key.algorithm() != Algorithm::Ed25519 {
+        return None;
+    }
+    let openssh = key.to_openssh().ok()?;
+    let canonical = parse_ed25519_host_key(&openssh).ok()?;
+    let fp = fingerprint_for_host_key(&canonical);
+    Some((canonical, fp))
+}
+
+fn verify_server_ed25519_key(expected_canonical: &str, server_key: &PublicKeyOrCertificate) -> bool {
+    let PublicKeyOrCertificate::PublicKey { key, .. } = server_key else {
+        return false;
+    };
+    let Some((actual, _)) = format_bare_ed25519_key(key) else {
+        return false;
+    };
+    actual == expected_canonical
+}
+
+struct ScanHostKeyHandler {
+    captured: Arc<Mutex<Option<(String, String)>>>,
+}
+
+impl client::Handler for ScanHostKeyHandler {
+    type Error = russh::Error;
+
+    fn check_server_key(
+        &mut self,
+        server_public_key: &PublicKeyOrCertificate,
+    ) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send {
+        if let PublicKeyOrCertificate::PublicKey { key, .. } = server_public_key {
+            if let Some(pair) = format_bare_ed25519_key(key) {
+                if let Ok(mut guard) = self.captured.lock() {
+                    *guard = Some(pair);
+                }
+            }
+        }
+        // Always abort handshake right after inspecting the host key.
+        async { Ok(false) }
+    }
+}
+
+struct PinnedHostKeyHandler {
+    expected_host_key: String,
+    verified: Arc<AtomicBool>,
+}
+
+impl client::Handler for PinnedHostKeyHandler {
+    type Error = russh::Error;
+
+    fn check_server_key(
+        &mut self,
+        server_public_key: &PublicKeyOrCertificate,
+    ) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send {
+        let matched = verify_server_ed25519_key(&self.expected_host_key, server_public_key);
+        if matched {
+            self.verified.store(true, Ordering::Release);
+        }
+        async move { Ok(matched) }
+    }
+}
+
+fn build_russh_config(ed25519_only_hostkey: bool, timeout: Duration) -> Arc<client::Config> {
+    let mut preferred = Preferred::default();
+    if ed25519_only_hostkey {
+        preferred.key = Cow::Borrowed(&[Algorithm::Ed25519]);
+    }
+    Arc::new(client::Config {
+        inactivity_timeout: Some(timeout),
+        preferred,
+        ..Default::default()
+    })
 }
 
 fn classify_ssh_failure(code: Option<i32>, stderr_text: &str) -> String {
@@ -289,7 +326,168 @@ fn classify_ssh_failure(code: Option<i32>, stderr_text: &str) -> String {
     }
 }
 
-fn dispatch_ssh(spec: &Value, request: Value, expected_impl: Option<&str>, auth: &SshAuth) -> Result<Value, String> {
+async fn connect_pinned_session(
+    endpoint: &str,
+    ssh_port: u16,
+    pinned_host_key: &str,
+    timeout: Duration,
+) -> Result<client::Handle<PinnedHostKeyHandler>, String> {
+    let config = build_russh_config(true, timeout);
+    let verified = Arc::new(AtomicBool::new(false));
+    let handler = PinnedHostKeyHandler {
+        expected_host_key: pinned_host_key.to_string(),
+        verified: Arc::clone(&verified),
+    };
+    let addr = format!("{endpoint}:{ssh_port}");
+    let res = tokio::time::timeout(timeout, client::connect(config, addr, handler))
+        .await
+        .map_err(|_| "SSH 连接超时：请确认云防火墙已放行 SSH 端口且节点处于运行状态。".to_string())?;
+    match res {
+        Ok(handle) => Ok(handle),
+        Err(e) => {
+            if !verified.load(Ordering::Acquire) {
+                let lower = e.to_string().to_ascii_lowercase();
+                if lower.contains("unknown key") || lower.contains("reject") || lower.contains("kex") {
+                    return Err("SSH 主机公钥校验失败：远端公钥与本地固定值不匹配（可能重装或存在中间人风险）。".to_string());
+                }
+            }
+            let msg = e.to_string();
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("refused") {
+                Err(format!("无法连接 {endpoint}:{ssh_port}（连接被拒绝，请检查 SSH 端口或 sshd 状态）。"))
+            } else if lower.contains("timed out") || lower.contains("timeout") {
+                Err("SSH 连接超时：请确认云防火墙已放行 SSH 端口且节点处于运行状态。".to_string())
+            } else {
+                Err(format!("SSH 握手失败：{msg}"))
+            }
+        }
+    }
+}
+
+async fn authenticate_session<H: client::Handler>(
+    handle: &mut client::Handle<H>,
+    user: &str,
+    auth: &SshAuth,
+) -> Result<(), String> {
+    match auth {
+        SshAuth::Key(key_path) => {
+            let key = load_secret_key(key_path, None).map_err(|e| match e {
+                russh::keys::Error::KeyIsEncrypted => {
+                    "SSH 私钥已加密且未提供口令，请使用无口令私钥或改为密码认证。".to_string()
+                }
+                other => format!("加载 SSH 私钥失败（{}）：{other}", key_path.display()),
+            })?;
+            let hash_alg = if key.algorithm().is_rsa() {
+                handle.best_supported_rsa_hash().await.ok().flatten().flatten()
+            } else {
+                None
+            };
+            let key_with_hash = PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg);
+            let res = handle
+                .authenticate_publickey(user, key_with_hash)
+                .await
+                .map_err(|e| format!("SSH 公钥认证通讯异常：{e}"))?;
+            match res {
+                AuthResult::Success => Ok(()),
+                AuthResult::Failure { .. } => {
+                    Err("SSH 公钥认证被拒绝：请检查 SSH 用户名和私钥是否已在远端节点授权。".to_string())
+                }
+            }
+        }
+        SshAuth::Password(password) => {
+            let res = handle
+                .authenticate_password(user, password.as_str())
+                .await
+                .map_err(|e| format!("SSH 密码认证通讯异常：{e}"))?;
+            match res {
+                AuthResult::Success => Ok(()),
+                AuthResult::Failure { remaining_methods, .. } => {
+                    if remaining_methods.contains(&MethodKind::KeyboardInteractive) {
+                        let mut kb = handle
+                            .authenticate_keyboard_interactive_start(user, None)
+                            .await
+                            .map_err(|e| format!("SSH 交互认证异常：{e}"))?;
+                        for _ in 0..4 {
+                            match kb {
+                                KeyboardInteractiveAuthResponse::Success => return Ok(()),
+                                KeyboardInteractiveAuthResponse::Failure { .. } => break,
+                                KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                                    let answers = prompts
+                                        .into_iter()
+                                        .map(|_| password.as_str().to_string())
+                                        .collect();
+                                    kb = handle
+                                        .authenticate_keyboard_interactive_respond(answers)
+                                        .await
+                                        .map_err(|e| format!("SSH 交互认证响应异常：{e}"))?;
+                                }
+                            }
+                        }
+                    }
+                    Err("SSH 密码认证失败：请检查用户名与密码是否正确，或确认服务器允许密码登录。".to_string())
+                }
+            }
+        }
+    }
+}
+
+async fn exec_remote_command<H: client::Handler>(
+    handle: &mut client::Handle<H>,
+    command: &str,
+    stdin_payload: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<(Option<i32>, Vec<u8>, Vec<u8>), String> {
+    let mut channel = tokio::time::timeout(timeout, handle.channel_open_session())
+        .await
+        .map_err(|_| "打开 SSH 会话通道超时。".to_string())?
+        .map_err(|e| format!("打开 SSH 会话通道失败：{e}"))?;
+
+    tokio::time::timeout(timeout, channel.exec(true, command.as_bytes()))
+        .await
+        .map_err(|_| "执行远端 SSH 命令超时。".to_string())?
+        .map_err(|e| format!("发送 SSH exec 请求失败：{e}"))?;
+
+    if let Some(bytes) = stdin_payload {
+        if !bytes.is_empty() {
+            tokio::time::timeout(timeout, channel.data(bytes))
+                .await
+                .map_err(|_| "写入 SSH 标准输入超时。".to_string())?
+                .map_err(|e| format!("写入 SSH 标准输入失败：{e}"))?;
+        }
+        tokio::time::timeout(timeout, channel.eof())
+            .await
+            .map_err(|_| "发送 SSH EOF 超时。".to_string())?
+            .map_err(|e| format!("发送 SSH EOF 失败：{e}"))?;
+    }
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut exit_code: Option<i32> = None;
+
+    tokio::time::timeout(timeout, async {
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
+                ChannelMsg::ExtendedData { data, ext: 1 } => stderr.extend_from_slice(&data),
+                ChannelMsg::ExitStatus { exit_status } => exit_code = Some(exit_status as i32),
+                ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .map_err(|_| "等待远端 SSH 命令结果超时。".to_string())?;
+
+    let _ = channel.close().await;
+    Ok((exit_code, stdout, stderr))
+}
+
+async fn dispatch_ssh(
+    spec: &Value,
+    request: Value,
+    expected_impl: Option<&str>,
+    auth: &SshAuth,
+) -> Result<Value, String> {
     let protocol = spec.get("protocol").and_then(|v| v.as_str()).unwrap_or("wireguard");
     let agent_bytes = agent_bytes_for(protocol);
     if let Some(expected) = expected_impl {
@@ -320,86 +518,28 @@ fn dispatch_ssh(spec: &Value, request: Value, expected_impl: Option<&str>, auth:
     }))
     .map_err(|e| format!("serialize SSH payload failed: {e}"))?;
 
-    let tmp_dir = std::env::temp_dir().join(format!("pvm-rust-ssh-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("create ssh temp dir failed: {e}"))?;
-    let known_hosts = tmp_dir.join("known_hosts");
-    let host_alias = format!("pvm-node-{node_id}");
-    std::fs::write(&known_hosts, format!("{host_alias} {host_key}\n"))
-        .map_err(|e| format!("write known_hosts failed: {e}"))?;
-
-    let null_file = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let remote_cmd = if ssh_user == "root" {
         REMOTE_BOOTSTRAP.to_string()
     } else {
         format!("sudo -n {REMOTE_BOOTSTRAP}")
     };
 
-    let mut cmd = Command::new(ssh_binary("ssh"));
-    cmd.args([
-        "-T",
-        "-F",
-        null_file,
-        "-p",
-        &ssh_port.to_string(),
-        "-o",
-        "StrictHostKeyChecking=yes",
-        "-o",
-        &format!("UserKnownHostsFile={}", known_hosts.to_string_lossy()),
-        "-o",
-        &format!("GlobalKnownHostsFile={null_file}"),
-        "-o",
-        &format!("HostKeyAlias={host_alias}"),
-        "-o",
-        "HostKeyAlgorithms=ssh-ed25519",
-        "-o",
-        "CheckHostIP=no",
-        "-o",
-        "UpdateHostKeys=no",
-        "-o",
-        "IdentityAgent=none",
-        "-o",
-        "ForwardAgent=no",
-        "-o",
-        "ControlMaster=no",
-        "-o",
-        "ControlPath=none",
-        "-o",
-        "ConnectTimeout=10",
-        "-o",
-        "ServerAliveInterval=10",
-        "-o",
-        "ServerAliveCountMax=2",
-    ]);
-    configure_ssh_auth(&mut cmd, auth, &tmp_dir)?;
-    cmd.args([&format!("{ssh_user}@{endpoint}"), &remote_cmd])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-
-    let spawn_res = cmd.spawn();
-    let output_res = match spawn_res {
-        Ok(mut child) => {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(&payload);
-            }
-            child.wait_with_output()
-        }
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            return Err(format!("无法启动本地 ssh 客户端：{e}"));
-        }
+    let exec_timeout = if expected_impl.is_some() {
+        Duration::from_secs(120)
+    } else {
+        Duration::from_secs(30)
     };
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 
-    let output = output_res.map_err(|e| format!("SSH 执行异常：{e}"))?;
-    if !output.status.success() {
-        let stderr_text = String::from_utf8_lossy(&output.stderr);
+    let mut handle = connect_pinned_session(&endpoint, ssh_port as u16, &host_key, SSH_CONNECT_TIMEOUT).await?;
+    authenticate_session(&mut handle, ssh_user, auth).await?;
+    let (exit_code, stdout, stderr) =
+        exec_remote_command(&mut handle, &remote_cmd, Some(&payload), exec_timeout).await?;
+    let _ = handle
+        .disconnect(Disconnect::ByApplication, "", "en")
+        .await;
+
+    if exit_code != Some(0) {
+        let stderr_text = String::from_utf8_lossy(&stderr);
         if let Some(last_line) = stderr_text.trim().lines().last() {
             if let Ok(err_json) = serde_json::from_str::<Value>(last_line) {
                 if let Some(msg) = err_json.get("error").and_then(|v| v.as_str()) {
@@ -407,10 +547,10 @@ fn dispatch_ssh(spec: &Value, request: Value, expected_impl: Option<&str>, auth:
                 }
             }
         }
-        return Err(classify_ssh_failure(output.status.code(), &stderr_text));
+        return Err(classify_ssh_failure(exit_code, &stderr_text));
     }
 
-    let evidence: Value = serde_json::from_slice(&output.stdout)
+    let evidence: Value = serde_json::from_slice(&stdout)
         .map_err(|_| "Remote agent returned an invalid public receipt.".to_string())?;
     let observed_node = evidence
         .get("baseline")
@@ -422,9 +562,15 @@ fn dispatch_ssh(spec: &Value, request: Value, expected_impl: Option<&str>, auth:
     Ok(evidence)
 }
 
-pub fn observe_remote(spec: &Value, auth: &SshAuth) -> Result<Value, String> {
+pub async fn observe_remote(spec: &Value, auth: &SshAuth) -> Result<Value, String> {
     let protocol = spec.get("protocol").and_then(|v| v.as_str()).unwrap_or("wireguard");
-    let default_port = if protocol == "wireguard" { 51820 } else if protocol == "vless-reality" { 443 } else { 8443 };
+    let default_port = if protocol == "wireguard" {
+        51820
+    } else if protocol == "vless-reality" {
+        443
+    } else {
+        8443
+    };
     let listen_port = spec.get("listen_port").and_then(|v| v.as_u64()).unwrap_or(default_port);
     let node_id = spec.get("node_id").and_then(|v| v.as_str()).unwrap_or("");
     let evidence = dispatch_ssh(
@@ -439,7 +585,8 @@ pub fn observe_remote(spec: &Value, auth: &SshAuth) -> Result<Value, String> {
         }),
         None,
         auth,
-    )?;
+    )
+    .await?;
     if evidence.get("status").and_then(|v| v.as_str()) != Some("observed") {
         return Err("Unexpected observation status from remote agent.".to_string());
     }
@@ -449,7 +596,7 @@ pub fn observe_remote(spec: &Value, auth: &SshAuth) -> Result<Value, String> {
         .ok_or_else(|| "Missing baseline in observation response.".to_string())
 }
 
-pub fn mutate_remote(
+pub async fn mutate_remote(
     plan: &Value,
     private_key: Option<&[u8]>,
     client_secret: Option<&[u8]>,
@@ -515,129 +662,51 @@ pub fn mutate_remote(
             .insert("client_secret".to_string(), json!(s));
     }
     let expected_impl = plan.get("implementation_digest").and_then(|v| v.as_str());
-    dispatch_ssh(spec, request, expected_impl, auth)
+    dispatch_ssh(spec, request, expected_impl, auth).await
 }
 
-pub fn fingerprint_for_host_key(host_key: &str) -> String {
-    let body = host_key.split_whitespace().nth(1).unwrap_or("");
-    if let Ok(raw) = STANDARD.decode(body) {
-        let digest = Sha256::digest(&raw);
-        let b64 = STANDARD.encode(digest);
-        return format!("SHA256:{}", b64.trim_end_matches('='));
-    }
-    String::new()
-}
-
-fn parse_ed25519_from_known_hosts(text: &str) -> Option<(String, String)> {
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let mut parts = trimmed.split_whitespace();
-        let _host_col = parts.next();
-        if let (Some(alg), Some(key)) = (parts.next(), parts.next()) {
-            if alg == "ssh-ed25519" && !key.is_empty() && STANDARD.decode(key).is_ok() {
-                let full = format!("{alg} {key}");
-                let fp = fingerprint_for_host_key(&full);
-                return Some((full, fp));
-            }
-        }
-    }
-    None
-}
-
-fn scan_host_key_via_ssh(host: &str, ssh_port: u16) -> Result<Value, String> {
-    let tmp_dir = std::env::temp_dir().join(format!("pvm-keyscan-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("create keyscan temp dir failed: {e}"))?;
-    let known_hosts = tmp_dir.join("known_hosts");
-    let null_file = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    let port_str = ssh_port.to_string();
-
-    let mut cmd = Command::new(ssh_binary("ssh"));
-    cmd.args(["-F", null_file]);
-    if host.parse::<Ipv4Addr>().is_ok() {
-        cmd.arg("-4");
-    }
-    cmd.args([
-        "-p",
-        &port_str,
-        "-o",
-        "StrictHostKeyChecking=accept-new",
-        "-o",
-        &format!("UserKnownHostsFile={}", known_hosts.to_string_lossy()),
-        "-o",
-        &format!("GlobalKnownHostsFile={null_file}"),
-        "-o",
-        "HostKeyAlgorithms=ssh-ed25519",
-        "-o",
-        "KexAlgorithms=curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,diffie-hellman-group-exchange-sha256",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "PubkeyAuthentication=no",
-        "-o",
-        "PasswordAuthentication=no",
-        "-o",
-        "KbdInteractiveAuthentication=no",
-        "-o",
-        "ConnectTimeout=10",
-        "-N",
-        &format!("pvm-keyscan@{host}"),
-    ]);
-    cmd.stdin(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-
-    let out = cmd.output();
-    let kh_text = std::fs::read_to_string(&known_hosts).unwrap_or_default();
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-
-    if let Some((full, fp)) = parse_ed25519_from_known_hosts(&kh_text) {
-        return Ok(json!({ "ok": true, "host_key": full, "fingerprint": fp }));
-    }
-
-    let out = out.map_err(|e| format!("无法执行 ssh：{e}"))?;
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    let lower = stderr.to_ascii_lowercase();
-    if lower.contains("connection refused") {
-        return Err(format!("无法连接 {host}:{ssh_port}（连接被拒绝，请检查 SSH 端口或 sshd 状态）。"));
-    }
-    if lower.contains("timed out") || lower.contains("timeout") || stderr.is_empty() {
-        return Err(format!("扫描 {host}:{ssh_port} 主机指纹超时，请检查 IP、云防火墙端口 {ssh_port} 或网络连通性。"));
-    }
-    let brief: String = stderr.lines().last().unwrap_or(&stderr).chars().take(120).collect();
-    Err(format!("未能从 {host}:{ssh_port} 扫描到 ssh-ed25519 主机公钥（{brief}）。"))
-}
-
-pub fn scan_host_key(endpoint: &str, ssh_port: u16) -> Result<Value, String> {
+pub async fn scan_host_key(endpoint: &str, ssh_port: u16) -> Result<Value, String> {
     let host = validate_endpoint(endpoint)?;
     if ssh_port == 0 {
         return Err("Invalid SSH port.".to_string());
     }
-    let mut cmd = Command::new(ssh_binary("ssh-keyscan"));
-    if host.parse::<Ipv4Addr>().is_ok() {
-        cmd.arg("-4");
-    }
-    let port_str = ssh_port.to_string();
-    cmd.args(["-T", "10", "-p", &port_str, "-t", "ed25519", &host]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let out = cmd.output().map_err(|e| format!("无法执行 ssh-keyscan：{e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    if let Some((full, fp)) = parse_ed25519_from_known_hosts(&stdout) {
+    let captured = Arc::new(Mutex::new(None));
+    let handler = ScanHostKeyHandler {
+        captured: Arc::clone(&captured),
+    };
+    let config = build_russh_config(true, SSH_CONNECT_TIMEOUT);
+    let addr = format!("{host}:{ssh_port}");
+    let connect_res = tokio::time::timeout(SSH_CONNECT_TIMEOUT, client::connect(config, addr, handler)).await;
+
+    if let Some((full, fp)) = captured.lock().ok().and_then(|g| g.clone()) {
         return Ok(json!({ "ok": true, "host_key": full, "fingerprint": fp }));
     }
-    scan_host_key_via_ssh(&host, ssh_port)
+
+    match connect_res {
+        Err(_) => Err(format!(
+            "扫描 {host}:{ssh_port} 主机指纹超时，请检查 IP、云防火墙端口 {ssh_port} 或网络连通性。"
+        )),
+        Ok(Err(err)) => {
+            let msg = err.to_string();
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("refused") {
+                Err(format!(
+                    "无法连接 {host}:{ssh_port}（连接被拒绝，请检查 SSH 端口或 sshd 状态）。"
+                ))
+            } else if lower.contains("timed out") || lower.contains("timeout") {
+                Err(format!(
+                    "扫描 {host}:{ssh_port} 主机指纹超时，请检查 IP、云防火墙端口 {ssh_port} 或网络连通性。"
+                ))
+            } else {
+                let brief: String = msg.chars().take(120).collect();
+                Err(format!("未能从 {host}:{ssh_port} 扫描到 ssh-ed25519 主机公钥（{brief}）。"))
+            }
+        }
+        Ok(Ok(_)) => Err(format!("未能从 {host}:{ssh_port} 扫描到 ssh-ed25519 主机公钥。")),
+    }
 }
 
-pub fn probe_ssh_login(
+pub async fn probe_ssh_login(
     endpoint: &str,
     ssh_port: u16,
     preferred_user: Option<&str>,
@@ -654,7 +723,7 @@ pub fn probe_ssh_login(
             (parsed, fingerprint_for_host_key(hk))
         }
         None => {
-            let res = scan_host_key(&host, ssh_port)?;
+            let res = scan_host_key(&host, ssh_port).await?;
             let hk = res["host_key"].as_str().unwrap_or("").to_string();
             let fp = res["fingerprint"].as_str().unwrap_or("").to_string();
             (hk, fp)
@@ -688,49 +757,18 @@ pub fn probe_ssh_login(
         }
     }
 
-    let tmp_dir = std::env::temp_dir().join(format!("pvm-ssh-probe-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("create temp dir failed: {e}"))?;
-    let known_hosts = tmp_dir.join("known_hosts");
-    let alias = format!("pvm-probe-{host}");
-    let _ = std::fs::write(&known_hosts, format!("{alias} {}\n", scanned.0));
-    let null_file = if cfg!(windows) { "NUL" } else { "/dev/null" };
-
     for user in &candidates {
-        let mut cmd = Command::new(ssh_binary("ssh"));
-        cmd.args([
-            "-F",
-            null_file,
-            "-p",
-            &ssh_port.to_string(),
-            "-o",
-            "StrictHostKeyChecking=yes",
-            "-o",
-            &format!("UserKnownHostsFile={}", known_hosts.to_string_lossy()),
-            "-o",
-            &format!("GlobalKnownHostsFile={null_file}"),
-            "-o",
-            &format!("HostKeyAlias={alias}"),
-            "-o",
-            "IdentityAgent=none",
-            "-o",
-            "ConnectTimeout=6",
-        ]);
-        configure_ssh_auth(&mut cmd, auth, &tmp_dir)?;
-        cmd.args([
-            &format!("{user}@{host}"),
-            "id -u && (test \"$(id -u)\" -eq 0 || sudo -n true) && echo PVM_SUDO_OK || echo PVM_NO_SUDO",
-        ]);
-        cmd.stdin(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        if let Ok(out) = cmd.output() {
-            if out.status.success() {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let has_sudo = stdout.contains("PVM_SUDO_OK");
-                let _ = std::fs::remove_dir_all(&tmp_dir);
+        let Ok(mut handle) = connect_pinned_session(&host, ssh_port, &scanned.0, SSH_PROBE_TIMEOUT).await else {
+            continue;
+        };
+        if authenticate_session(&mut handle, user, auth).await.is_ok() {
+            let sudo_cmd = "id -u && (test \"$(id -u)\" -eq 0 || sudo -n true) && echo PVM_SUDO_OK || echo PVM_NO_SUDO";
+            if let Ok((Some(0), stdout, _)) =
+                exec_remote_command(&mut handle, sudo_cmd, None, SSH_PROBE_TIMEOUT).await
+            {
+                let out_str = String::from_utf8_lossy(&stdout);
+                let has_sudo = out_str.contains("PVM_SUDO_OK");
+                let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
                 return Ok(json!({
                     "ok": true,
                     "ssh_user": user,
@@ -740,8 +778,9 @@ pub fn probe_ssh_login(
                 }));
             }
         }
+        let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
     }
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+
     let err_msg = match auth {
         SshAuth::Key(_) => format!(
             "已尝试 SSH 用户名 ({}) 均未通过公钥认证，请先授权公钥或检查用户名。",
@@ -755,36 +794,36 @@ pub fn probe_ssh_login(
     Err(err_msg)
 }
 
-pub fn generate_operator_ssh_key(ws: &Path) -> Result<Value, String> {
-    let home = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .map_err(|_| "无法定位用户主目录。".to_string())?;
-    let ssh_dir = PathBuf::from(home).join(".ssh");
-    std::fs::create_dir_all(&ssh_dir).map_err(|e| format!("创建 ~/.ssh 目录失败: {e}"))?;
+fn generate_operator_ssh_key_in_dir(ssh_dir: &Path) -> Result<Value, String> {
+    std::fs::create_dir_all(ssh_dir).map_err(|e| format!("创建 ~/.ssh 目录失败: {e}"))?;
     let priv_path = ssh_dir.join("pvm_ed25519");
     let pub_path = ssh_dir.join("pvm_ed25519.pub");
 
     let created = if !priv_path.is_file() {
-        let mut cmd = Command::new(ssh_binary("ssh-keygen"));
-        cmd.args([
-            "-t",
-            "ed25519",
-            "-N",
-            "",
-            "-C",
-            "personal-vpn-manager",
-            "-f",
-            &priv_path.to_string_lossy(),
-        ]);
-        #[cfg(windows)]
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        let keypair = Ed25519Keypair::from_seed(&seed);
+        seed.zeroize();
+
+        let mut priv_key = PrivateKey::from(keypair);
+        priv_key.set_comment("personal-vpn-manager");
+        let priv_pem = priv_key
+            .to_openssh(LineEnding::LF)
+            .map_err(|e| format!("编码 SSH 私钥失败：{e}"))?;
+        let pub_line = priv_key
+            .public_key()
+            .to_openssh()
+            .map_err(|e| format!("编码 SSH 公钥失败：{e}"))?;
+
+        std::fs::write(&priv_path, priv_pem.as_bytes())
+            .map_err(|e| format!("写入 SSH 私钥文件失败：{e}"))?;
+        #[cfg(unix)]
         {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&priv_path, std::fs::Permissions::from_mode(0o600));
         }
-        let out = cmd.output().map_err(|e| format!("调用 ssh-keygen 失败: {e}"))?;
-        if !out.status.success() {
-            return Err(format!("生成 SSH 密钥对失败：{}", String::from_utf8_lossy(&out.stderr)));
-        }
+        std::fs::write(&pub_path, format!("{pub_line}\n"))
+            .map_err(|e| format!("写入 SSH 公钥文件失败：{e}"))?;
         true
     } else {
         false
@@ -801,7 +840,6 @@ pub fn generate_operator_ssh_key(ws: &Path) -> Result<Value, String> {
             "sudo sh -c 'id -u pvm >/dev/null 2>&1 || useradd -m -s /bin/bash pvm; mkdir -p /home/pvm/.ssh && chmod 700 /home/pvm/.ssh && (grep -qxF \"{pub_key}\" /home/pvm/.ssh/authorized_keys 2>/dev/null || echo \"{pub_key}\" >> /home/pvm/.ssh/authorized_keys) && chmod 600 /home/pvm/.ssh/authorized_keys && chown -R pvm:pvm /home/pvm/.ssh && echo \"pvm ALL=(ALL) NOPASSWD:ALL\" > /etc/sudoers.d/pvm && chmod 440 /etc/sudoers.d/pvm && visudo -cf /etc/sudoers.d/pvm >/dev/null && echo PVM_SSH_READY:pvm'"
         )
     };
-    let _ = ws;
     Ok(json!({
         "ok": true,
         "private_key_path": priv_path.to_string_lossy(),
@@ -811,14 +849,23 @@ pub fn generate_operator_ssh_key(ws: &Path) -> Result<Value, String> {
     }))
 }
 
+pub fn generate_operator_ssh_key(_ws: &Path) -> Result<Value, String> {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map_err(|_| "无法定位用户主目录。".to_string())?;
+    let ssh_dir = PathBuf::from(home).join(".ssh");
+    generate_operator_ssh_key_in_dir(&ssh_dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use russh::keys::load_public_key;
 
     #[test]
     fn resolve_node_ssh_auth_supports_all_three_modes() {
-        let dir = std::env::temp_dir().join(format!("pvm-ssh-test-{}", Uuid::new_v4()));
-        let secrets_dir = std::env::temp_dir().join(format!("pvm-ssh-sec-{}", Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("pvm-ssh-test-{}", uuid::Uuid::new_v4()));
+        let secrets_dir = std::env::temp_dir().join(format!("pvm-ssh-sec-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let store = LocalSecretStore::new(&secrets_dir);
 
@@ -880,17 +927,54 @@ mod tests {
     }
 
     #[test]
-    fn parse_ed25519_from_known_hosts_extracts_standard_and_custom_port_lines() {
-        let key_b64 = STANDARD.encode(b"\x00\x00\x00\x0bssh-ed25519mock-key-32bytes!!");
-        let sample = format!("# comment\n[203.0.113.55]:2222 ssh-ed25519 {key_b64}\n");
-        let (full, fp) = parse_ed25519_from_known_hosts(&sample).expect("should parse bracketed port line");
-        assert_eq!(full, format!("ssh-ed25519 {key_b64}"));
-        assert!(fp.starts_with("SHA256:"));
+    fn test_generate_operator_ssh_key_pure_rust() {
+        let dir = std::env::temp_dir().join(format!("pvm-russh-keygen-{}", uuid::Uuid::new_v4()));
+        let first = generate_operator_ssh_key_in_dir(&dir).expect("generate ed25519 keypair");
+        assert_eq!(first["ok"].as_bool(), Some(true));
+        assert_eq!(first["created"].as_bool(), Some(true));
 
-        let std_line = format!("198.51.100.1 ssh-ed25519 {key_b64} root@host");
-        let (full2, fp2) = parse_ed25519_from_known_hosts(&std_line).expect("should parse standard line");
-        assert_eq!(full, full2);
-        assert_eq!(fp, fp2);
+        let priv_path = PathBuf::from(first["private_key_path"].as_str().expect("priv path"));
+        let pub_path = dir.join("pvm_ed25519.pub");
+        assert!(priv_path.is_file());
+        assert!(pub_path.is_file());
+
+        let loaded_priv = load_secret_key(&priv_path, None).expect("reload private key with russh");
+        let loaded_pub = load_public_key(&pub_path).expect("reload public key with russh");
+        assert_eq!(loaded_priv.algorithm(), Algorithm::Ed25519);
+        assert_eq!(loaded_priv.public_key().to_bytes().unwrap(), loaded_pub.to_bytes().unwrap());
+        assert!(first["public_key"]
+            .as_str()
+            .unwrap()
+            .starts_with("ssh-ed25519 "));
+        assert!(first["auth_command"]
+            .as_str()
+            .unwrap()
+            .contains("PVM_SSH_READY:pvm"));
+
+        // Second invocation reuses existing keypair without overwriting
+        let second = generate_operator_ssh_key_in_dir(&dir).expect("reuse existing keypair");
+        assert_eq!(second["created"].as_bool(), Some(false));
+        assert_eq!(second["public_key"], first["public_key"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pinned_host_key_verification_logic() {
+        let kp1 = Ed25519Keypair::from_seed(&[0x11u8; 32]);
+        let pk1 = PrivateKey::from(kp1).public_key().clone();
+        let (canonical1, fp1) = format_bare_ed25519_key(&pk1).expect("format ed25519");
+        assert!(canonical1.starts_with("ssh-ed25519 "));
+        assert!(fp1.starts_with("SHA256:"));
+
+        let kp2 = Ed25519Keypair::from_seed(&[0x22u8; 32]);
+        let pk2 = PrivateKey::from(kp2).public_key().clone();
+
+        let wrapped1 = PublicKeyOrCertificate::from(pk1);
+        let wrapped2 = PublicKeyOrCertificate::from(pk2);
+
+        assert!(verify_server_ed25519_key(&canonical1, &wrapped1));
+        assert!(!verify_server_ed25519_key(&canonical1, &wrapped2));
     }
 
     #[test]

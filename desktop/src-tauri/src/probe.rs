@@ -82,8 +82,80 @@ pub fn select_physical_interface(candidates: &[Value]) -> Option<String> {
     ranked.into_iter().next().map(|(_, alias)| alias)
 }
 
+const MACOS_VIRTUAL_IFACE_PREFIXES: &[&str] = &[
+    "utun", "lo", "bridge", "awdl", "llw", "gif", "stf", "ipsec", "tap", "tun", "anpi", "ap",
+];
+
+fn is_virtual_macos_interface(iface: &str) -> bool {
+    let lower = iface.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    if MACOS_VIRTUAL_IFACE_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+    VIRTUAL_NIC_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+/// Extracts the primary physical IPv4 default-gateway interface from macOS `netstat -rn -f inet`
+/// or `route -n get default` output while skipping `utun`/virtual tunnel interfaces.
+pub fn select_macos_physical_interface(route_output: &str, ifconfig_output: Option<&str>) -> Option<String> {
+    let mut ranked: Vec<(usize, String)> = Vec::new();
+    for line in route_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("interface:") {
+            let iface = rest.trim();
+            if !is_virtual_macos_interface(iface) {
+                ranked.push((0, iface.to_string()));
+            }
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() >= 4 && cols[0] == "default" {
+            let iface = cols.last().copied().unwrap_or("").trim();
+            if !is_virtual_macos_interface(iface) {
+                let flags = cols.get(2).copied().unwrap_or("");
+                let priority = if flags.contains('G') { 1 } else { 2 };
+                ranked.push((priority, iface.to_string()));
+            }
+        }
+    }
+    if let Some(ifconfig) = ifconfig_output {
+        ranked.retain(|(_, iface)| {
+            let marker = format!("{iface}:");
+            ifconfig.contains(&marker)
+        });
+    }
+    ranked.sort_by_key(|(prio, _)| *prio);
+    ranked.into_iter().next().map(|(_, iface)| iface)
+}
+
 fn detect_physical_interface_uncached() -> Option<String> {
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let netstat_out = Command::new("netstat")
+            .args(["-rn", "-f", "inet"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+        if let Some(raw) = netstat_out {
+            if let Some(iface) = select_macos_physical_interface(&raw, None) {
+                return Some(iface);
+            }
+        }
+        let route_out = Command::new("route")
+            .args(["-n", "get", "default"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())?;
+        return select_macos_physical_interface(&route_out, None);
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         return None;
     }
@@ -140,6 +212,20 @@ pub fn find_mihomo_executable() -> Result<PathBuf, String> {
             list.push(PathBuf::from(local_app).join("Programs").join("Clash Verge").join("verge-mihomo.exe"));
         }
         list
+    } else if cfg!(target_os = "macos") {
+        let mut list = vec![
+            PathBuf::from("/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo"),
+            PathBuf::from("/Applications/Clash Verge.app/Contents/MacOS/mihomo"),
+            PathBuf::from("/Applications/FlClash.app/Contents/MacOS/FlClashCore"),
+            PathBuf::from("/opt/homebrew/bin/mihomo"),
+            PathBuf::from("/usr/local/bin/mihomo"),
+        ];
+        if let Ok(home) = std::env::var("HOME") {
+            let home_dir = PathBuf::from(home);
+            list.push(home_dir.join("Applications/Clash Verge.app/Contents/MacOS/verge-mihomo"));
+            list.push(home_dir.join("Applications/Clash Verge.app/Contents/MacOS/mihomo"));
+        }
+        list
     } else {
         vec![PathBuf::from("/usr/local/bin/mihomo"), PathBuf::from("/usr/bin/mihomo")]
     };
@@ -157,6 +243,14 @@ fn find_country_mmdb() -> Option<PathBuf> {
             let p = PathBuf::from(appdata)
                 .join("io.github.clash-verge-rev.clash-verge-rev")
                 .join("Country.mmdb");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    } else if cfg!(target_os = "macos") {
+        if let Ok(home) = std::env::var("HOME") {
+            let p = PathBuf::from(home)
+                .join("Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/Country.mmdb");
             if p.is_file() {
                 return Some(p);
             }
@@ -612,4 +706,44 @@ pub fn save_probe_result(ws: &Path, node_id: &str, result: &Value) -> Result<(),
     let p = ws.join("nodes").join(node_id).join("probe.json");
     let text = serde_json::to_string_pretty(result).map_err(|e| format!("serialize probe failed: {e}"))?;
     std::fs::write(p, format!("{text}\n")).map_err(|e| format!("write probe.json failed: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_select_macos_physical_interface_skips_utun_and_picks_en0() {
+        let netstat_sample = "\
+Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            198.18.0.1         UGScg               utun4
+default            192.168.1.1        UGScIg                en0
+127                127.0.0.1          UCS                   lo0
+";
+        assert_eq!(
+            select_macos_physical_interface(netstat_sample, None).as_deref(),
+            Some("en0")
+        );
+
+        let route_get_sample = "\
+   route to: default
+destination: default
+       mask: default
+    gateway: 192.168.1.1
+  interface: en1
+      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>
+";
+        assert_eq!(
+            select_macos_physical_interface(route_get_sample, None).as_deref(),
+            Some("en1")
+        );
+
+        let utun_only = "\
+default            198.18.0.1         UGScg               utun3
+";
+        assert_eq!(select_macos_physical_interface(utun_only, None), None);
+    }
 }

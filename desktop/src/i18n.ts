@@ -9,6 +9,7 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
     "nav.changes": "变更",
     "nav.backups": "备份",
     "sidebar.dpapiTitle": "Windows DPAPI 本地密钥保管已启用",
+    "sidebar.keychainTitle": "macOS Keychain 本地主密钥保管已启用",
     "sidebar.logs": "实时日志",
     "sidebar.settings": "设置",
     "sidebar.toggle": "收起 / 展开侧边栏",
@@ -233,6 +234,7 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
     "changes.approveExecute": "批准并执行",
 
     "backups.dpapiCustody": "DPAPI 本地主密钥托管",
+    "backups.keychainCustody": "macOS Keychain 主密钥托管",
     "backups.ageSign": "age 加密 + Ed25519 签名",
     "backups.generation": "恢复代际 G{gen}",
     "backups.createNow": "立即备份",
@@ -324,6 +326,7 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
     "nav.changes": "Changes",
     "nav.backups": "Backups",
     "sidebar.dpapiTitle": "Windows DPAPI local secret custody active",
+    "sidebar.keychainTitle": "macOS Keychain master key custody active",
     "sidebar.logs": "Live Logs",
     "sidebar.settings": "Settings",
     "sidebar.toggle": "Toggle Sidebar",
@@ -548,6 +551,7 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
     "changes.approveExecute": "Approve & Execute",
 
     "backups.dpapiCustody": "DPAPI Local Key Custody",
+    "backups.keychainCustody": "macOS Keychain Key Custody",
     "backups.ageSign": "age Encrypted + Ed25519 Signed",
     "backups.generation": "Generation G{gen}",
     "backups.createNow": "Backup Now",
