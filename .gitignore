@@ -10,3 +10,7 @@ desktop/node_modules/
 desktop/dist/
 desktop/src-tauri/target/
 desktop/src-tauri/gen/
+desktop/src-tauri/resources/mihomo
+desktop/src-tauri/resources/mihomo.exe
+desktop/src-tauri/resources/Country.mmdb
+desktop/src-tauri/resources/wintun.dll

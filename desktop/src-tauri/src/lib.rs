@@ -3,6 +3,7 @@ pub mod clash;
 pub mod devices;
 pub mod journal;
 pub mod probe;
+pub mod proxy;
 pub mod remote_scripts;
 pub mod routing;
 pub mod secrets;
@@ -19,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use sub_server::SubscriptionManager;
-use tauri::State;
+use tauri::{Manager, State};
 use workspace::{
     atomic_write_json, build_immutable_plan, canonical_json, create_node_in_workspace,
     delete_node_in_workspace, load_settings, load_workspace_snapshot, lookup_ip_metadata,
@@ -28,26 +29,40 @@ use workspace::{
 };
 
 pub struct AppState {
-    workspace: PathBuf,
+    pub(crate) workspace: PathBuf,
     logs: Mutex<Vec<Value>>,
     sub: SubscriptionManager,
+    pub(crate) proxy: proxy::ProxyRuntimeManager,
 }
 
 impl AppState {
     fn new(workspace: PathBuf) -> Self {
+        let mut initial_logs = vec![json!({
+            "ts": "--:--:--",
+            "level": "INFO",
+            "source": "tauri",
+            "msg": "Tauri 2 Rust 控制面已就绪，正在管理本地工作区与系统安全存储"
+        })];
+        if let Some(recovered_msg) = proxy::sysproxy::recover_stale_guard_on_startup() {
+            initial_logs.insert(
+                0,
+                json!({
+                    "ts": "启动自愈",
+                    "level": "WARN",
+                    "source": "proxy",
+                    "msg": recovered_msg
+                }),
+            );
+        }
         Self {
             workspace,
-            logs: Mutex::new(vec![json!({
-                "ts": "--:--:--",
-                "level": "INFO",
-                "source": "tauri",
-                "msg": "Tauri 2 Rust 控制面已就绪，正在管理本地工作区与系统安全存储"
-            })]),
+            logs: Mutex::new(initial_logs),
             sub: SubscriptionManager::new(),
+            proxy: proxy::ProxyRuntimeManager::new(),
         }
     }
 
-    fn append_log(&self, level: &str, source: &str, msg: impl Into<String>) {
+    pub(crate) fn append_log(&self, level: &str, source: &str, msg: impl Into<String>) {
         if let Ok(mut guard) = self.logs.lock() {
             guard.insert(
                 0,
@@ -486,8 +501,29 @@ async fn handle_probe_nodes(state: &AppState, body: Value) -> Result<Value, Stri
     }))
 }
 
+async fn try_hot_reload_proxy(state: &AppState) -> bool {
+    if !state.proxy.is_running() {
+        return false;
+    }
+    match LocalSecretStore::open_default() {
+        Ok(store) => match state.proxy.reload_if_running(&state.workspace, &store).await {
+            Ok(true) => {
+                state.append_log("OK", "proxy", "内置 Mihomo 代理已热重载最新配置");
+                true
+            }
+            Ok(false) => false,
+            Err(e) => {
+                state.append_log("WARN", "proxy", format!("内置代理自动热重载失败：{e}"));
+                false
+            }
+        },
+        Err(_) => false,
+    }
+}
+
 #[tauri::command]
 async fn api_dispatch(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     method: String,
     path: String,
@@ -500,6 +536,134 @@ async fn api_dispatch(
 
     match (m.as_str(), route) {
         ("GET", "/api/v1/workspace") => serde_json::to_value(state.snapshot()?).map_err(|e| e.to_string()),
+        ("GET", "/api/v1/proxy/status") => state.proxy.status(&state.workspace).await,
+        ("POST", "/api/v1/proxy/start") => {
+            let store = LocalSecretStore::open_default()?;
+            let status = state.proxy.start(&state.workspace, &store).await?;
+            let port = status["mixed_port"].as_u64().unwrap_or(7897);
+            let sys_on = status["system_proxy_active"].as_bool().unwrap_or(false);
+            state.append_log(
+                "OK",
+                "proxy",
+                if sys_on {
+                    format!("内置 Mihomo 代理已启动（127.0.0.1:{port}，已接管系统代理）")
+                } else {
+                    format!("内置 Mihomo 代理已启动（仅本机端口 127.0.0.1:{port}）")
+                },
+            );
+            proxy::tray::sync_tray_from_status(&app, &status);
+            Ok(status)
+        }
+        ("POST", "/api/v1/proxy/stop") => {
+            let status = state.proxy.stop(&state.workspace).await?;
+            state.append_log("INFO", "proxy", "内置 Mihomo 代理已停止并还原系统代理");
+            proxy::tray::sync_tray_from_status(&app, &status);
+            Ok(status)
+        }
+        ("POST", "/api/v1/proxy/reload") => {
+            let store = LocalSecretStore::open_default()?;
+            let reloaded = state.proxy.reload_if_running(&state.workspace, &store).await?;
+            let status = state.proxy.status(&state.workspace).await?;
+            if reloaded {
+                state.append_log("OK", "proxy", "内置 Mihomo 代理已完成配置热重载");
+                proxy::tray::sync_tray_from_status(&app, &status);
+            }
+            Ok(json!({ "ok": true, "reloaded": reloaded, "proxy": status }))
+        }
+        ("PATCH", "/api/v1/proxy/settings") => {
+            let patch: proxy::ProxySettingsPatch =
+                serde_json::from_value(body_val).map_err(|e| format!("代理配置格式有误: {e}"))?;
+            let store = LocalSecretStore::open_default()?;
+            let status = state.proxy.update_settings(&state.workspace, &store, patch).await?;
+            state.append_log("INFO", "proxy", "已更新内置代理运行配置");
+            proxy::tray::sync_tray_from_status(&app, &status);
+            Ok(status)
+        }
+        ("POST", "/api/v1/proxy/takeover") => {
+            let target = body_val
+                .get("target")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "缺少流量接管类型。".to_string())?;
+            let enabled = body_val
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let store = LocalSecretStore::open_default()?;
+            let status = state
+                .proxy
+                .set_takeover(&state.workspace, &store, target, enabled)
+                .await?;
+            let label = if target == "tun" { "TUN 虚拟网卡" } else { "系统代理" };
+            state.append_log(
+                "OK",
+                "proxy",
+                format!("已{}{label}", if enabled { "开启" } else { "关闭" }),
+            );
+            proxy::tray::sync_tray_from_status(&app, &status);
+            Ok(status)
+        }
+        ("POST", "/api/v1/proxy/relaunch-elevated") => {
+            let was_running = state.proxy.is_running();
+            let mut settings = proxy::ProxyRuntimeManager::load_settings(&state.workspace);
+            settings.tun_enabled = true;
+            if !was_running {
+                settings.system_proxy = false;
+            }
+            proxy::ProxyRuntimeManager::save_settings(&state.workspace, &settings)?;
+            let _ = state.proxy.stop_sync();
+            proxy::core::relaunch_elevated()?;
+            let app_clone = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                app_clone.exit(0);
+            });
+            Ok(json!({ "ok": true, "relaunching": true }))
+        }
+        ("POST", "/api/v1/proxy/select") => {
+            let group = body_val
+                .get("group")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Personal VPN");
+            let name = body_val
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "缺少目标节点名称。".to_string())?;
+            let status = state.proxy.select_proxy(&state.workspace, group, name).await?;
+            state.append_log("INFO", "proxy", format!("已切换出站「{group}」→ {name}"));
+            proxy::tray::sync_tray_from_status(&app, &status);
+            Ok(status)
+        }
+        ("POST", "/api/v1/proxy/delay") => {
+            let group = body_val
+                .get("group")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Personal VPN");
+            let url = body_val.get("url").and_then(|v| v.as_str());
+            let timeout_ms = body_val
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(4500);
+            state.proxy.test_group_delay(group, url, timeout_ms).await
+        }
+        ("GET", "/api/v1/proxy/connections") => state.proxy.connections().await,
+        ("POST", "/api/v1/proxy/connections/close") => {
+            let id = body_val.get("id").and_then(|v| v.as_str());
+            state.proxy.close_connections(id).await
+        }
+        ("POST", "/api/v1/proxy/core/install") => {
+            state.append_log("INFO", "proxy", "正在从官方 Release 下载并校验开源 Mihomo 内核...");
+            let core = proxy::core::install_or_update_mihomo_core().await?;
+            state.append_log(
+                "OK",
+                "proxy",
+                format!(
+                    "Mihomo 内核已就绪（{}）",
+                    core.version.as_deref().unwrap_or("unknown")
+                ),
+            );
+            let status = state.proxy.status(&state.workspace).await?;
+            Ok(json!({ "ok": true, "core": core, "proxy": status }))
+        }
         ("GET", "/api/v1/subscription/status") => Ok(state.sub.status()),
         ("GET", "/api/v1/export/clash") => {
             let store = LocalSecretStore::open_default()?;
@@ -538,7 +702,13 @@ async fn api_dispatch(
                     saved.custom_rules.len()
                 ),
             );
-            Ok(json!({ "ok": true, "routing": saved, "workspace": state.snapshot()? }))
+            let proxy_reloaded = try_hot_reload_proxy(&state).await;
+            Ok(json!({
+                "ok": true,
+                "routing": saved,
+                "proxy_reloaded": proxy_reloaded,
+                "workspace": state.snapshot()?,
+            }))
         }
         ("POST", "/api/v1/routing/preview") => {
             let cfg: routing::RoutingConfig = body_val
@@ -587,7 +757,11 @@ async fn api_dispatch(
                 "workspace": state.snapshot()?,
             }))
         }
-        ("POST", "/api/v1/nodes") => handle_create_node(&state, body_val).await,
+        ("POST", "/api/v1/nodes") => {
+            let res = handle_create_node(&state, body_val).await?;
+            let _ = try_hot_reload_proxy(&state).await;
+            Ok(res)
+        }
         ("POST", "/api/v1/nodes/probe") => handle_probe_nodes(&state, body_val).await,
         ("POST", "/api/v1/nodes/lookup-ip") => {
             let ip = body_val.get("ip").and_then(|v| v.as_str()).unwrap_or("");
@@ -1034,7 +1208,11 @@ async fn api_dispatch(
             }
             if m == "POST" && route.starts_with("/api/v1/plans/") && route.ends_with("/approve-execute") {
                 let raw_digest = &route["/api/v1/plans/".len()..route.len() - "/approve-execute".len()];
-                return handle_approve_execute(&state, url_decode(raw_digest)).await;
+                let res = handle_approve_execute(&state, url_decode(raw_digest)).await?;
+                if res.get("status").and_then(|v| v.as_str()) == Some("applied") {
+                    let _ = try_hot_reload_proxy(&state).await;
+                }
+                return Ok(res);
             }
             if m == "POST" && route.starts_with("/api/v1/plans/") && route.ends_with("/cancel") {
                 let raw_digest = &route["/api/v1/plans/".len()..route.len() - "/cancel".len()];
@@ -1042,11 +1220,15 @@ async fn api_dispatch(
             }
             if m == "PATCH" && route.starts_with("/api/v1/nodes/") {
                 let raw_id = &route["/api/v1/nodes/".len()..];
-                return handle_update_node(&state, url_decode(raw_id), body_val).await;
+                let res = handle_update_node(&state, url_decode(raw_id), body_val).await?;
+                let _ = try_hot_reload_proxy(&state).await;
+                return Ok(res);
             }
             if m == "DELETE" && route.starts_with("/api/v1/nodes/") {
                 let raw_id = &route["/api/v1/nodes/".len()..];
-                return handle_delete_node(&state, url_decode(raw_id)).await;
+                let res = handle_delete_node(&state, url_decode(raw_id)).await?;
+                let _ = try_hot_reload_proxy(&state).await;
+                return Ok(res);
             }
             Err(format!("未知的桌面端 API 路由：{m} {route}"))
         }
@@ -1056,11 +1238,54 @@ async fn api_dispatch(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let state = AppState::new(default_workspace_path());
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(state)
+        .setup(|app| {
+            proxy::tray::setup_tray(app)?;
+            let flag = proxy::core::pending_auto_tun_flag_path();
+            if flag.is_file() {
+                let _ = std::fs::remove_file(&flag);
+                if proxy::core::is_elevated() {
+                    let handle = app.handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        let state = handle.state::<AppState>();
+                        let mut settings = proxy::ProxyRuntimeManager::load_settings(&state.workspace);
+                        settings.tun_enabled = true;
+                        let _ = proxy::ProxyRuntimeManager::save_settings(&state.workspace, &settings);
+                        if let Ok(store) = LocalSecretStore::open_default() {
+                            match state.proxy.start(&state.workspace, &store).await {
+                                Ok(status) => {
+                                    state.append_log("OK", "proxy", "已以管理员身份自动启动内置代理并开启 TUN 模式");
+                                    proxy::tray::sync_tray_from_status(&handle, &status);
+                                    use tauri::Emitter;
+                                    let _ = handle.emit("proxy-state-changed", &status);
+                                }
+                                Err(e) => {
+                                    state.append_log("ERROR", "proxy", format!("提权后自动开启 TUN 失败：{e}"));
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .invoke_handler(tauri::generate_handler![api_dispatch])
-        .run(tauri::generate_context!())
-        .expect("error while running Kestrel Crossing desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building Kestrel Crossing desktop application");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            let state = app_handle.state::<AppState>();
+            let _ = state.proxy.stop_sync();
+        }
+    });
 }
 
 #[cfg(test)]

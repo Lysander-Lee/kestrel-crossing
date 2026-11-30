@@ -114,6 +114,7 @@ export function Toolbar({
 
   const titles: Record<ViewKey, string> = {
     workspace: translate(lang, "toolbar.title.workspace"),
+    proxy: translate(lang, "toolbar.title.proxy"),
     nodes: translate(lang, "toolbar.title.nodes"),
     devices: translate(lang, "toolbar.title.devices"),
     routing: translate(lang, "toolbar.title.routing"),
@@ -122,6 +123,7 @@ export function Toolbar({
   };
 
   const addLabel = translate(lang, view === "devices" ? "toolbar.addDevice" : "toolbar.addNode");
+  const showVpsActions = view !== "proxy";
 
   const handleToggleImport = () => {
     if (!nodes.length) return;
@@ -174,49 +176,51 @@ export function Toolbar({
           <RefreshCw className="w-3.5 h-3.5" />
         </button>
 
-        <button
-          type="button"
-          onClick={onProbeAll}
-          disabled={nodes.length === 0 || probingAll}
-          title={translate(lang, "toolbar.probeAll")}
-          aria-label={translate(lang, "toolbar.probeAll")}
-          className="icon-btn btn-spring"
-          style={{ color: "var(--accent)" }}
-        >
-          {probingAll ? (
-            <Loader2 className="w-4 h-4 spin-slow" />
-          ) : (
-            <Activity className="w-4 h-4" />
-          )}
-        </button>
+        {showVpsActions ? (
+          <>
+            <button
+              type="button"
+              onClick={onProbeAll}
+              disabled={nodes.length === 0 || probingAll}
+              title={translate(lang, "toolbar.probeAll")}
+              aria-label={translate(lang, "toolbar.probeAll")}
+              className="icon-btn btn-spring"
+              style={{ color: "var(--accent)" }}
+            >
+              {probingAll ? (
+                <Loader2 className="w-4 h-4 spin-slow" />
+              ) : (
+                <Activity className="w-4 h-4" />
+              )}
+            </button>
 
-        <button
-          type="button"
-          onClick={onContextAdd}
-          title={addLabel}
-          aria-label={addLabel}
-          className="icon-btn btn-spring"
-        >
-          <Plus className="w-4 h-4" />
-        </button>
+            <button
+              type="button"
+              onClick={onContextAdd}
+              title={addLabel}
+              aria-label={addLabel}
+              className="icon-btn btn-spring"
+            >
+              <Plus className="w-4 h-4" />
+            </button>
 
-        <button
-          type="button"
-          onClick={onToggleSubBanner}
-          title={translate(lang, "toolbar.localSub")}
-          aria-label={translate(lang, "toolbar.localSub")}
-          className="icon-btn relative btn-spring"
-        >
-          <Link2 className="w-3.5 h-3.5" />
-          {subActive ? (
-            <span
-              className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full"
-              style={{ background: "var(--ok-dot)" }}
-            />
-          ) : null}
-        </button>
+            <button
+              type="button"
+              onClick={onToggleSubBanner}
+              title={translate(lang, "toolbar.localSub")}
+              aria-label={translate(lang, "toolbar.localSub")}
+              className="icon-btn relative btn-spring"
+            >
+              <Link2 className="w-3.5 h-3.5" />
+              {subActive ? (
+                <span
+                  className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full"
+                  style={{ background: "var(--ok-dot)" }}
+                />
+              ) : null}
+            </button>
 
-        <div ref={importWrapRef} className="relative">
+            <div ref={importWrapRef} className="relative">
           <button
             type="button"
             onClick={handleToggleImport}
@@ -502,7 +506,9 @@ export function Toolbar({
               </button>
             </div>
           ) : null}
-        </div>
+            </div>
+          </>
+        ) : null}
 
         {showWindowControls ? (
           <div

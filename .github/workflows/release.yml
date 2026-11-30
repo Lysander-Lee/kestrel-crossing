@@ -110,6 +110,11 @@ jobs:
       - name: Run Rust unit tests
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
+      - name: Bundle official Mihomo sidecar and Country.mmdb (Strategy A)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node desktop/scripts/fetch-mihomo.mjs
+
       - name: Build Tauri application bundle
         working-directory: desktop
         run: npx tauri build

@@ -275,57 +275,11 @@ pub fn detect_lan_ipv4() -> Option<String> {
 }
 
 pub fn find_mihomo_executable() -> Result<PathBuf, String> {
-    let candidates: Vec<PathBuf> = if cfg!(windows) {
-        let mut list = vec![PathBuf::from(r"C:\Program Files\Clash Verge\verge-mihomo.exe")];
-        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-            list.push(PathBuf::from(local_app).join("Programs").join("Clash Verge").join("verge-mihomo.exe"));
-        }
-        list
-    } else if cfg!(target_os = "macos") {
-        let mut list = vec![
-            PathBuf::from("/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo"),
-            PathBuf::from("/Applications/Clash Verge.app/Contents/MacOS/mihomo"),
-            PathBuf::from("/Applications/FlClash.app/Contents/MacOS/FlClashCore"),
-            PathBuf::from("/opt/homebrew/bin/mihomo"),
-            PathBuf::from("/usr/local/bin/mihomo"),
-        ];
-        if let Ok(home) = std::env::var("HOME") {
-            let home_dir = PathBuf::from(home);
-            list.push(home_dir.join("Applications/Clash Verge.app/Contents/MacOS/verge-mihomo"));
-            list.push(home_dir.join("Applications/Clash Verge.app/Contents/MacOS/mihomo"));
-        }
-        list
-    } else {
-        vec![PathBuf::from("/usr/local/bin/mihomo"), PathBuf::from("/usr/bin/mihomo")]
-    };
-    for cand in candidates {
-        if cand.is_file() {
-            return Ok(cand);
-        }
-    }
-    Err("Clash Mihomo executable (verge-mihomo / mihomo) was not found.".to_string())
+    crate::proxy::core::resolve_mihomo_executable().map(|c| c.path)
 }
 
 fn find_country_mmdb() -> Option<PathBuf> {
-    if cfg!(windows) {
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            let p = PathBuf::from(appdata)
-                .join("io.github.clash-verge-rev.clash-verge-rev")
-                .join("Country.mmdb");
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    } else if cfg!(target_os = "macos") {
-        if let Ok(home) = std::env::var("HOME") {
-            let p = PathBuf::from(home)
-                .join("Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/Country.mmdb");
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    }
-    None
+    crate::proxy::core::resolve_country_mmdb()
 }
 
 fn yaml_quote(input: &str) -> String {

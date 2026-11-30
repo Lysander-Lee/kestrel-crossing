@@ -418,6 +418,20 @@ fn resolve_clash_target(
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ClashRuntimeOverrides {
+    pub mixed_port: u16,
+    pub allow_lan: bool,
+    pub bind_address: String,
+    pub mode: String,
+    pub external_controller: Option<String>,
+    pub secret: Option<String>,
+    pub interface_name: Option<String>,
+    pub tun_enabled: bool,
+    pub tun_stack: String,
+    pub tun_exclude_cidrs: Vec<String>,
+}
+
 /// Compiler 1: Clash Meta / Mihomo YAML
 pub fn render_clash_yaml(
     ws: &Path,
@@ -426,6 +440,26 @@ pub fn render_clash_yaml(
     strategy: Option<&str>,
     device_id: Option<&str>,
     routing_override: Option<&RoutingConfig>,
+) -> Result<String, String> {
+    render_clash_yaml_with_overrides(
+        ws,
+        store,
+        group_filter,
+        strategy,
+        device_id,
+        routing_override,
+        None,
+    )
+}
+
+pub fn render_clash_yaml_with_overrides(
+    ws: &Path,
+    store: &LocalSecretStore,
+    group_filter: Option<&str>,
+    strategy: Option<&str>,
+    device_id: Option<&str>,
+    routing_override: Option<&RoutingConfig>,
+    runtime_overrides: Option<&ClashRuntimeOverrides>,
 ) -> Result<String, String> {
     let nodes = collect_resolved_nodes(ws, store, group_filter, device_id)?;
     let routing = routing_override
@@ -573,7 +607,7 @@ pub fn render_clash_yaml(
             continue;
         }
         let target = resolve_clash_target(&cr.target, has_auto, &group_names, &node_id_set);
-        let suffix = if matches!(cr.rule_type.as_str(), "IP-CIDR" | "IP-CIDR6" | "GEOIP") {
+        let suffix = if matches!(cr.rule_type.as_str(), "IP-CIDR" | "IP-CIDR6") {
             ",no-resolve"
         } else {
             ""
@@ -629,18 +663,89 @@ pub fn render_clash_yaml(
 
     if routing.bypass_cn {
         rules.push("  - DOMAIN-SUFFIX,cn,DIRECT".to_string());
-        rules.push("  - GEOIP,CN,DIRECT,no-resolve".to_string());
+        // Never add `,no-resolve` to GEOIP,CN so domestic .com domains (e.g. baidu.com, miui.com, bilibili.com)
+        // resolve via domestic DNS and hit DIRECT instead of falling through to MATCH -> proxy.
+        rules.push("  - GEOIP,CN,DIRECT".to_string());
     }
 
     rules.push(format!("  - MATCH,{}", routing.final_action));
 
+    let force_fake_ip = runtime_overrides.map(|o| o.tun_enabled).unwrap_or(false);
+    let effective_dns_mode = if force_fake_ip {
+        "fake-ip"
+    } else {
+        routing.dns_mode.as_str()
+    };
     let dns_block = format!(
-        "dns:\n  enable: true\n  enhanced-mode: {}\n  fake-ip-range: 198.18.0.1/16\n  default-nameserver:\n    - 223.5.5.5\n    - 1.1.1.1\n  nameserver:\n    - https://dns.alidns.com/dns-query\n    - https://1.1.1.1/dns-query\n",
-        routing.dns_mode
+        "dns:\n  enable: true\n  enhanced-mode: {effective_dns_mode}\n  fake-ip-range: 198.19.0.1/16\n  default-nameserver:\n    - 223.5.5.5\n    - 119.29.29.29\n  proxy-server-nameserver:\n    - 223.5.5.5\n    - 119.29.29.29\n  nameserver:\n    - 223.5.5.5\n    - 119.29.29.29\n    - https://dns.alidns.com/dns-query\n    - https://doh.pub/dns-query\n"
     );
 
+    let tun_block = if let Some(ov) = runtime_overrides.filter(|o| o.tun_enabled) {
+        let stack = match ov.tun_stack.as_str() {
+            "system" => "system",
+            "gvisor" => "gvisor",
+            _ => "mixed",
+        };
+        let auto_detect = ov
+            .interface_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none();
+        let mut block = format!(
+            "tun:\n  enable: true\n  stack: {stack}\n  device: KestrelTun\n  inet4-address:\n    - 198.19.0.1/30\n  auto-route: true\n  auto-detect-interface: {auto_detect}\n  strict-route: true\n  dns-hijack:\n    - any:53\n"
+        );
+        if !ov.tun_exclude_cidrs.is_empty() {
+            block.push_str("  route-exclude-address:\n");
+            for cidr in &ov.tun_exclude_cidrs {
+                let clean = cidr.trim();
+                if !clean.is_empty() {
+                    block.push_str(&format!("    - \"{clean}\"\n"));
+                }
+            }
+        }
+        block
+    } else {
+        String::new()
+    };
+
+    let mixed_port = runtime_overrides.map(|o| o.mixed_port).unwrap_or(7890);
+    let allow_lan = runtime_overrides.map(|o| o.allow_lan).unwrap_or(false);
+    let mode = runtime_overrides
+        .map(|o| match o.mode.as_str() {
+            "global" => "global",
+            "direct" => "direct",
+            _ => "rule",
+        })
+        .unwrap_or("rule");
+    let mut header = String::new();
+    if let Some(ov) = runtime_overrides {
+        if let Some(iface) = ov.interface_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            header.push_str(&format!("interface-name: \"{}\"\n", yaml_quote(iface)));
+        }
+    }
+    header.push_str(&format!(
+        "mixed-port: {mixed_port}\nallow-lan: {allow_lan}\n"
+    ));
+    if let Some(ov) = runtime_overrides {
+        let bind = if ov.allow_lan { "*" } else { ov.bind_address.as_str() };
+        header.push_str(&format!("bind-address: \"{}\"\n", yaml_quote(bind)));
+    }
+    header.push_str(&format!("mode: {mode}\nlog-level: info\nipv6: false\n"));
+    if let Some(ov) = runtime_overrides {
+        if let Some(ctrl) = &ov.external_controller {
+            header.push_str(&format!(
+                "external-controller: \"{}\"\n",
+                yaml_quote(ctrl)
+            ));
+        }
+        if let Some(sec) = &ov.secret {
+            header.push_str(&format!("secret: \"{}\"\n", yaml_quote(sec)));
+        }
+    }
+
     Ok(format!(
-        "mixed-port: 7890\nallow-lan: false\nmode: rule\nlog-level: info\nipv6: false\n{dns_block}proxies:\n{}\nproxy-groups:\n{}\nrules:\n{}\n",
+        "{header}{dns_block}{tun_block}proxies:\n{}\nproxy-groups:\n{}\nrules:\n{}\n",
         proxy_blocks.join("\n"),
         group_blocks.join("\n"),
         rules.join("\n")
@@ -1115,7 +1220,8 @@ mod tests {
         assert!(yaml.contains("DOMAIN-SUFFIX,corp.example.internal,DIRECT"));
         assert!(yaml.contains("name: \"AI 服务\""));
         assert!(yaml.contains("分组 · AI专线"));
-        assert!(yaml.contains("GEOIP,CN,DIRECT,no-resolve"));
+        assert!(yaml.contains("  - GEOIP,CN,DIRECT\n"));
+        assert!(!yaml.contains("GEOIP,CN,DIRECT,no-resolve"));
         assert!(yaml.contains("MATCH,Personal VPN"));
 
         // 2. sing-box 1.14.5 JSON

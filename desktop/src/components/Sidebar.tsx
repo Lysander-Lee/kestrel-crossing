@@ -4,27 +4,33 @@ import {
   LayoutGrid,
   Lock,
   Monitor,
+  Power,
   Route,
   Server,
   Settings,
   Terminal,
 } from "lucide-react";
 import { Locale, translate } from "../i18n";
-import { ViewKey } from "../types/api";
+import { NodeItem, ProxyStatusSnapshot, ViewKey } from "../types/api";
 import { BrandMark } from "./BrandMark";
+import { ProxyCapsule } from "./ProxyCapsule";
 
 interface SidebarProps {
   activeView: ViewKey;
   collapsed: boolean;
   isMac: boolean;
+  nodes: NodeItem[];
   nodeCount: number;
   deviceCount: number;
   pendingCount: number;
   gateBlocked: boolean;
   logOpen: boolean;
   hasUpdate: boolean;
+  proxyStatus: ProxyStatusSnapshot | null;
+  proxyBusy: boolean;
   lang: Locale;
   onSelectView: (view: ViewKey) => void;
+  onToggleProxy: () => void;
   onToggleLogs: () => void;
   onOpenSettings: () => void;
   onStartDragging: (e: React.MouseEvent) => void;
@@ -34,14 +40,18 @@ export function Sidebar({
   activeView,
   collapsed,
   isMac,
+  nodes,
   nodeCount,
   deviceCount,
   pendingCount,
   gateBlocked,
   logOpen,
   hasUpdate,
+  proxyStatus,
+  proxyBusy,
   lang,
   onSelectView,
+  onToggleProxy,
   onToggleLogs,
   onOpenSettings,
   onStartDragging,
@@ -53,6 +63,7 @@ export function Sidebar({
     badge?: number;
     badgePending?: boolean;
   }> = [
+    { key: "proxy", labelKey: "nav.proxy", icon: <Power className="w-4 h-4 shrink-0" /> },
     { key: "workspace", labelKey: "nav.workspace", icon: <LayoutGrid className="w-4 h-4 shrink-0" /> },
     { key: "nodes", labelKey: "nav.nodes", icon: <Server className="w-4 h-4 shrink-0" />, badge: nodeCount },
     { key: "devices", labelKey: "nav.devices", icon: <Monitor className="w-4 h-4 shrink-0" />, badge: deviceCount },
@@ -133,7 +144,18 @@ export function Sidebar({
         </nav>
       </div>
 
-      <div className="px-3 pb-3 pt-2 space-y-1">
+      <div className="px-3 pb-3 pt-2 space-y-1.5">
+        <ProxyCapsule
+          proxy={proxyStatus}
+          nodes={nodes}
+          busy={proxyBusy}
+          collapsed={collapsed}
+          active={activeView === "proxy"}
+          lang={lang}
+          onOpenView={() => onSelectView("proxy")}
+          onToggle={onToggleProxy}
+        />
+
         <button
           type="button"
           onClick={onToggleLogs}

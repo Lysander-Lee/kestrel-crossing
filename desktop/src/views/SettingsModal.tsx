@@ -1,9 +1,12 @@
 import {
   Check,
+  Cpu,
+  Download,
   ExternalLink,
   Loader2,
   Monitor,
   Moon,
+  Power,
   RefreshCw,
   Sliders,
   Sun,
@@ -14,7 +17,15 @@ import { useEffect, useState } from "react";
 import { BrandMark } from "../components/BrandMark";
 import { Locale, translate } from "../i18n";
 import { formatBytes } from "../lib/region";
-import { AppSettings, DownloadedUpdate, SettingsTab, ThemePreference, ToastTone, UpdateCheckResult } from "../types/api";
+import {
+  AppSettings,
+  DownloadedUpdate,
+  ProxyStatusSnapshot,
+  SettingsTab,
+  ThemePreference,
+  ToastTone,
+  UpdateCheckResult,
+} from "../types/api";
 
 export interface UpdatePanelState {
   checking: boolean;
@@ -28,11 +39,16 @@ interface SettingsModalProps {
   open: boolean;
   tab: SettingsTab;
   settings: AppSettings;
+  proxyStatus: ProxyStatusSnapshot | null;
+  proxyBusy: boolean;
+  installingCore: boolean;
   updateState: UpdatePanelState;
   cachedAuthCommand: string;
   lang: Locale;
   onSwitchTab: (tab: SettingsTab) => void;
   onPatchSettings: (patch: Partial<AppSettings>, toastKey?: string) => void;
+  onUpdateProxySettings: (patch: Record<string, unknown>) => Promise<void>;
+  onInstallProxyCore: () => Promise<void>;
   onGenerateSshKey: () => Promise<void>;
   onCheckUpdates: (silent: boolean) => Promise<void>;
   onDownloadUpdate: () => Promise<void>;
@@ -47,11 +63,16 @@ export function SettingsModal({
   open,
   tab,
   settings,
+  proxyStatus,
+  proxyBusy,
+  installingCore,
   updateState,
   cachedAuthCommand,
   lang,
   onSwitchTab,
   onPatchSettings,
+  onUpdateProxySettings,
+  onInstallProxyCore,
   onGenerateSshKey,
   onCheckUpdates,
   onDownloadUpdate,
@@ -66,6 +87,8 @@ export function SettingsModal({
   const [subTtl, setSubTtl] = useState(settings.subTtl || 180);
   const [clashMode, setClashMode] = useState(settings.clashMode || "url-test");
   const [genKeyBusy, setGenKeyBusy] = useState(false);
+  const [proxyPort, setProxyPort] = useState(String(proxyStatus?.settings.mixed_port ?? 7897));
+  const [proxyBypass, setProxyBypass] = useState((proxyStatus?.settings.bypass_domains ?? []).join(", "));
 
   useEffect(() => {
     if (!open) return;
@@ -73,7 +96,17 @@ export function SettingsModal({
     setSubPort(settings.subPort || 54312);
     setSubTtl(settings.subTtl || 180);
     setClashMode(settings.clashMode || "url-test");
-  }, [open, settings.sshKeyPath, settings.subPort, settings.subTtl, settings.clashMode]);
+    setProxyPort(String(proxyStatus?.settings.mixed_port ?? 7897));
+    setProxyBypass((proxyStatus?.settings.bypass_domains ?? []).join(", "));
+  }, [
+    open,
+    settings.sshKeyPath,
+    settings.subPort,
+    settings.subTtl,
+    settings.clashMode,
+    proxyStatus?.settings.mixed_port,
+    proxyStatus?.settings.bypass_domains,
+  ]);
 
   if (!open) return null;
 
@@ -115,7 +148,12 @@ export function SettingsModal({
       }}
       className="modal-mask absolute inset-0 z-40 flex items-center justify-center p-4"
     >
-      <div className="sheet-glass w-full max-w-[680px] rounded-2xl overflow-hidden sheet-enter flex flex-col">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={translate(lang, "settings.title")}
+        className="sheet-glass w-full max-w-[680px] rounded-2xl overflow-hidden sheet-enter flex flex-col"
+      >
         <div
           className="px-6 py-3.5 border-b flex items-center justify-between shrink-0"
           style={{ borderColor: "var(--border)" }}
@@ -144,6 +182,14 @@ export function SettingsModal({
             >
               <Sliders className="w-4 h-4 shrink-0" />
               <span>{translate(lang, "settings.tab.general")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onSwitchTab("proxy")}
+              className={`settings-nav-item btn-spring ${tab === "proxy" ? "active" : ""}`}
+            >
+              <Power className="w-4 h-4 shrink-0" />
+              <span>{translate(lang, "settings.tab.proxy")}</span>
             </button>
             <button
               type="button"
@@ -223,6 +269,181 @@ export function SettingsModal({
                         </button>
                       </div>
                     </div>
+                  </div>
+                </div>
+              </div>
+            ) : null}
+
+            {tab === "proxy" ? (
+              <div className="space-y-4">
+                <div>
+                  <div
+                    className="text-[11px] font-semibold uppercase tracking-[0.04em] mb-2 px-1"
+                    style={{ color: "var(--muted-foreground)" }}
+                  >
+                    {translate(lang, "settings.tab.proxy")}
+                  </div>
+                  <div className="panel-surface rounded-xl divide-y overflow-hidden">
+                    <div className="px-4 py-3 flex items-center justify-between gap-3">
+                      <span className="text-[12.5px] font-medium whitespace-nowrap shrink-0">
+                        {translate(lang, "proxy.settings.autoSysproxy")}
+                      </span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-label={translate(lang, "proxy.settings.autoSysproxy")}
+                        aria-checked={proxyStatus?.settings.system_proxy ?? true}
+                        disabled={proxyBusy}
+                        onClick={() =>
+                          void onUpdateProxySettings({
+                            system_proxy: !(proxyStatus?.settings.system_proxy ?? true),
+                          })
+                        }
+                        className={`toggle-switch ${(proxyStatus?.settings.system_proxy ?? true) ? "on" : ""}`}
+                      >
+                        <span className="toggle-switch-knob" />
+                      </button>
+                    </div>
+
+                    <div className="px-4 py-3 flex items-center justify-between gap-3">
+                      <span className="text-[12.5px] font-medium whitespace-nowrap shrink-0">
+                        {translate(lang, "proxy.settings.tunStack")}
+                      </span>
+                      <div className="seg-group shrink-0">
+                        {(["mixed", "system", "gvisor"] as const).map((st) => (
+                          <button
+                            key={st}
+                            type="button"
+                            disabled={proxyBusy}
+                            onClick={() => void onUpdateProxySettings({ tun_stack: st })}
+                            className={`seg-btn btn-spring ${
+                              (proxyStatus?.settings.tun_stack || "mixed") === st ? "active" : ""
+                            }`}
+                          >
+                            {st}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="px-4 py-3 flex items-center justify-between gap-3">
+                      <span className="text-[12.5px] font-medium whitespace-nowrap shrink-0">
+                        {translate(lang, "proxy.settings.allowLan")}
+                      </span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-label={translate(lang, "proxy.settings.allowLan")}
+                        aria-checked={Boolean(proxyStatus?.settings.allow_lan)}
+                        disabled={proxyBusy}
+                        onClick={() =>
+                          void onUpdateProxySettings({
+                            allow_lan: !(proxyStatus?.settings.allow_lan ?? false),
+                          })
+                        }
+                        className={`toggle-switch ${proxyStatus?.settings.allow_lan ? "on" : ""}`}
+                      >
+                        <span className="toggle-switch-knob" />
+                      </button>
+                    </div>
+
+                    <div className="px-4 py-3 flex items-center justify-between gap-3">
+                      <span className="text-[12.5px] font-medium whitespace-nowrap shrink-0">
+                        {translate(lang, "proxy.settings.mixedPort")}
+                      </span>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        aria-label={translate(lang, "proxy.settings.mixedPort")}
+                        value={proxyPort}
+                        onChange={(e) => setProxyPort(e.target.value.replace(/[^\d]/g, "").slice(0, 5))}
+                        onBlur={() => {
+                          const p = Math.min(65535, Math.max(1024, Number(proxyPort) || 7897));
+                          setProxyPort(String(p));
+                          if (p !== (proxyStatus?.settings.mixed_port ?? 7897)) {
+                            void onUpdateProxySettings({ mixed_port: p });
+                          }
+                        }}
+                        className="field-input mono text-right shrink-0"
+                        style={{ width: 92 }}
+                      />
+                    </div>
+
+                    <div className="px-4 py-3 space-y-2">
+                      <span className="block text-[12.5px] font-medium">{translate(lang, "proxy.settings.bypass")}</span>
+                      <input
+                        type="text"
+                        value={proxyBypass}
+                        onChange={(e) => setProxyBypass(e.target.value)}
+                        onBlur={() => {
+                          const list = proxyBypass
+                            .split(/[\n,;]+/)
+                            .map((s) => s.trim())
+                            .filter(Boolean);
+                          void onUpdateProxySettings({ bypass_domains: list });
+                        }}
+                        placeholder="corp.internal, 100.64.*"
+                        className="field-input mono w-full"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <div
+                    className="text-[11px] font-semibold uppercase tracking-[0.04em] mb-2 px-1"
+                    style={{ color: "var(--muted-foreground)" }}
+                  >
+                    Mihomo Core
+                  </div>
+                  <div className="panel-surface rounded-xl px-4 py-3 flex items-center justify-between gap-3">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        <Cpu className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                        <span className="text-[12.5px] font-semibold">
+                          {proxyStatus?.core.version || translate(lang, "proxy.core.missing")}
+                        </span>
+                        <span
+                          className="text-[10.5px] px-1.5 py-0.5 rounded-full"
+                          style={{
+                            background: proxyStatus?.core.available ? "var(--ok-bg)" : "var(--warn-bg)",
+                            color: proxyStatus?.core.available ? "var(--ok)" : "var(--warn)",
+                          }}
+                        >
+                          {proxyStatus?.core.source === "bundled"
+                            ? translate(lang, "proxy.core.sourceBundled")
+                            : proxyStatus?.core.source === "managed"
+                              ? translate(lang, "proxy.core.sourceManaged")
+                              : proxyStatus?.core.source === "system-installed"
+                                ? translate(lang, "proxy.core.sourceSystem")
+                                : translate(lang, "proxy.core.missing")}
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-mono truncate" style={{ color: "var(--muted-foreground)" }}>
+                        {proxyStatus?.core.path || proxyStatus?.core.managed_dir || "—"}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={installingCore}
+                      onClick={() => void onInstallProxyCore()}
+                      className="btn-spring shrink-0 px-3 py-1.5 rounded-lg border text-[11.5px] font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
+                      style={{ background: "var(--card)", borderColor: "var(--border)", color: "var(--foreground)" }}
+                    >
+                      {installingCore ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Download className="w-3 h-3" />
+                      )}
+                      <span>
+                        {installingCore
+                          ? translate(lang, "proxy.core.installing")
+                          : proxyStatus?.core.available
+                            ? translate(lang, "proxy.core.update")
+                            : translate(lang, "proxy.core.installNow")}
+                      </span>
+                    </button>
                   </div>
                 </div>
               </div>

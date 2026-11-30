@@ -1,3 +1,4 @@
+import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { LogDrawer } from "./components/LogDrawer";
 import { Sidebar } from "./components/Sidebar";
@@ -22,6 +23,8 @@ import {
   NodeShareUri,
   PlanItem,
   ProbeNodeResult,
+  ProxyConnectionItem,
+  ProxyStatusSnapshot,
   RestorePreview,
   RoutingConfig,
   RoutingPreviewResult,
@@ -40,6 +43,7 @@ import { DevicesView } from "./views/DevicesView";
 import { NodeDrawer } from "./views/NodeDrawer";
 import { NodeFormSubmit, NodeModal } from "./views/NodeModal";
 import { NodesView } from "./views/NodesView";
+import { ProxyView } from "./views/ProxyView";
 import { QrModal, QrModalData } from "./views/QrModal";
 import { createDefaultRoutingConfig, RoutingView } from "./views/RoutingView";
 import { SettingsModal, UpdatePanelState } from "./views/SettingsModal";
@@ -114,7 +118,7 @@ export function App() {
   });
   const [isMaximized, setIsMaximized] = useState(false);
 
-  const [view, setView] = useState<ViewKey>("workspace");
+  const [view, setView] = useState<ViewKey>("proxy");
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedPlanId, setSelectedPlanId] = useState<string | null>(null);
 
@@ -136,6 +140,11 @@ export function App() {
   const [authority, setAuthority] = useState<AuthorityPublic | undefined>(undefined);
   const [backupBusy, setBackupBusy] = useState(false);
   const [routing, setRouting] = useState<RoutingConfig>(() => createDefaultRoutingConfig("bypass-cn-lan"));
+  const [proxyStatus, setProxyStatus] = useState<ProxyStatusSnapshot | null>(null);
+  const [proxyBusy, setProxyBusy] = useState(false);
+  const [installingCore, setInstallingCore] = useState(false);
+  const [proxyConnections, setProxyConnections] = useState<ProxyConnectionItem[]>([]);
+  const [proxyConnectionsLoading, setProxyConnectionsLoading] = useState(false);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [settings, setSettings] = useState<AppSettings>(getInitialSettings);
 
@@ -327,6 +336,446 @@ export function App() {
     }, 2000);
     return () => window.clearTimeout(timer);
   }, [apiMode, checkForUpdates, hydrated, settings.autoCheckUpdates]);
+
+  const refreshProxyStatus = useCallback(async () => {
+    if (!apiMode) {
+      setProxyStatus((prev) => {
+        if (prev) return prev;
+        return {
+          ok: true,
+          running: false,
+          lifecycle: "stopped",
+          mixed_port: 7897,
+          mode: "rule",
+          system_proxy_active: false,
+          tun_active: false,
+          is_elevated: false,
+          started_at: null,
+          core_version: "v1.19 (demo)",
+          core: {
+            available: true,
+            path: "resources/mihomo",
+            source: "bundled",
+            version: "v1.19 (demo)",
+            mmdb_path: "resources/Country.mmdb",
+            wintun_path: "resources/wintun.dll",
+            is_elevated: false,
+            managed_dir: "~/.cache/kestrel-crossing/bin",
+          },
+          settings: {
+            mixed_port: 7897,
+            allow_lan: false,
+            mode: "rule",
+            system_proxy: true,
+            tun_enabled: false,
+            tun_stack: "mixed",
+            identity_device_id: null,
+            selected_choices: {},
+            bypass_domains: [],
+          },
+          foreign_proxy_warning: null,
+          last_error: null,
+          groups: [],
+          active_node: null,
+          upload_total: 0,
+          download_total: 0,
+          up_bps: 0,
+          down_bps: 0,
+          active_connections: 0,
+          terminal_commands: {
+            powershell: '$env:HTTP_PROXY="http://127.0.0.1:7897"; $env:HTTPS_PROXY="http://127.0.0.1:7897"; $env:ALL_PROXY="socks5://127.0.0.1:7897"',
+            bash: "export http_proxy=http://127.0.0.1:7897 https_proxy=http://127.0.0.1:7897 all_proxy=socks5://127.0.0.1:7897",
+            cmd: "set HTTP_PROXY=http://127.0.0.1:7897 && set HTTPS_PROXY=http://127.0.0.1:7897",
+          },
+        };
+      });
+      return;
+    }
+    try {
+      const snap = await apiJson<ProxyStatusSnapshot>("/api/v1/proxy/status");
+      setProxyStatus(snap);
+    } catch {
+      // ignore transient status poll failures
+    }
+  }, [apiMode]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    void refreshProxyStatus();
+  }, [hydrated, refreshProxyStatus]);
+
+  useEffect(() => {
+    if (!apiMode || !proxyStatus?.running) return;
+    const id = window.setInterval(() => {
+      if (!document.hidden) {
+        void refreshProxyStatus();
+      }
+    }, 2000);
+    return () => window.clearInterval(id);
+  }, [apiMode, proxyStatus?.running, refreshProxyStatus]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | undefined;
+    listen<ProxyStatusSnapshot>("proxy-state-changed", (ev) => {
+      if (ev.payload) setProxyStatus(ev.payload);
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
+  const handleProxyStart = useCallback(async () => {
+    if (!apiMode) {
+      setProxyStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              running: true,
+              lifecycle: "running",
+              system_proxy_active: prev.settings.system_proxy,
+              active_node: nodes[0]?.name ?? "us-demo-01",
+              groups: [
+                {
+                  name: "Personal VPN",
+                  type: "Selector",
+                  selectable: true,
+                  now: nodes[0]?.name ?? "us-demo-01",
+                  members: nodes.map((n) => ({
+                    name: n.name,
+                    type: n.protocol,
+                    delay_ms: n.latencyMs ?? 120,
+                  })),
+                },
+              ],
+            }
+          : prev
+      );
+      showToast("内置代理已启动（演示模式）", "ok");
+      return;
+    }
+    setProxyBusy(true);
+    try {
+      const snap = await apiJson<ProxyStatusSnapshot>("/api/v1/proxy/start", { method: "POST", body: {} });
+      setProxyStatus(snap);
+      showToast(
+        snap.system_proxy_active
+          ? `内置代理已启动（127.0.0.1:${snap.mixed_port}，系统代理已接管）`
+          : `内置代理已启动（仅本地端口 127.0.0.1:${snap.mixed_port}）`,
+        "ok"
+      );
+    } catch (err) {
+      showToast((err as Error)?.message || "启动内置代理失败", "danger");
+      void refreshProxyStatus();
+    } finally {
+      setProxyBusy(false);
+    }
+  }, [apiMode, nodes, refreshProxyStatus, showToast]);
+
+  const handleProxyStop = useCallback(async () => {
+    if (!apiMode) {
+      setProxyStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              running: false,
+              lifecycle: "stopped",
+              system_proxy_active: false,
+              tun_active: false,
+              up_bps: 0,
+              down_bps: 0,
+            }
+          : prev
+      );
+      showToast("内置代理已停止（演示模式）", "accent");
+      return;
+    }
+    setProxyBusy(true);
+    try {
+      const snap = await apiJson<ProxyStatusSnapshot>("/api/v1/proxy/stop", { method: "POST", body: {} });
+      setProxyStatus(snap);
+      setProxyConnections([]);
+      showToast("内置代理已停止，系统代理已还原", "accent");
+    } catch (err) {
+      showToast((err as Error)?.message || "停止内置代理失败", "danger");
+    } finally {
+      setProxyBusy(false);
+    }
+  }, [apiMode, showToast]);
+
+  const handleProxyTakeover = useCallback(
+    async (target: "sysproxy" | "tun", enabled: boolean) => {
+      if (!apiMode) {
+        setProxyStatus((prev) => {
+          if (!prev) return prev;
+          const wasRunning = prev.running;
+          const nextSys =
+            target === "sysproxy"
+              ? enabled
+              : !wasRunning && enabled
+                ? false
+                : prev.system_proxy_active;
+          const nextTun =
+            target === "tun"
+              ? enabled
+              : !wasRunning && enabled
+                ? false
+                : Boolean(prev.tun_active);
+          const nextRunning = nextSys || nextTun;
+          const nextGroups =
+            nextRunning && prev.groups.length === 0
+              ? [
+                  {
+                    name: "Personal VPN",
+                    type: "Selector",
+                    selectable: true,
+                    now: nodes[0]?.name ?? "us-demo-01",
+                    members: nodes.map((n) => ({
+                      name: n.name,
+                      type: n.protocol,
+                      delay_ms: n.latencyMs ?? 120,
+                    })),
+                  },
+                ]
+              : nextRunning
+                ? prev.groups
+                : [];
+          return {
+            ...prev,
+            running: nextRunning,
+            lifecycle: nextRunning ? "running" : "stopped",
+            active_node: nextRunning ? prev.active_node ?? nodes[0]?.name ?? "us-demo-01" : null,
+            groups: nextGroups,
+            system_proxy_active: nextSys,
+            tun_active: nextTun,
+            up_bps: nextRunning ? prev.up_bps : 0,
+            down_bps: nextRunning ? prev.down_bps : 0,
+          };
+        });
+        showToast(
+          `${enabled ? "已开启" : "已关闭"}${target === "tun" ? " TUN 模式" : "系统代理"}（演示模式）`,
+          enabled ? "ok" : "accent"
+        );
+        return;
+      }
+      setProxyBusy(true);
+      try {
+        const snap = await apiJson<ProxyStatusSnapshot>("/api/v1/proxy/takeover", {
+          method: "POST",
+          body: { target, enabled },
+        });
+        setProxyStatus(snap);
+        if (!snap.running) {
+          setProxyConnections([]);
+          showToast("内置代理已停止", "accent");
+        } else {
+          showToast(
+            `${enabled ? "已开启" : "已关闭"}${target === "tun" ? " TUN 虚拟网卡" : "系统代理"}`,
+            enabled ? "ok" : "accent"
+          );
+        }
+      } catch (err) {
+        showToast((err as Error)?.message || "切换流量接管失败", "danger");
+        void refreshProxyStatus();
+      } finally {
+        setProxyBusy(false);
+      }
+    },
+    [apiMode, nodes, refreshProxyStatus, showToast]
+  );
+
+  const handleRelaunchElevated = useCallback(async () => {
+    if (!apiMode) {
+      setProxyStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              running: true,
+              lifecycle: "running",
+              is_elevated: true,
+              tun_active: true,
+              active_node: prev.active_node ?? nodes[0]?.name ?? "us-demo-01",
+              core: { ...prev.core, is_elevated: true },
+            }
+          : prev
+      );
+      showToast("已模拟管理员提权并开启 TUN 模式（演示模式）", "ok");
+      return;
+    }
+    try {
+      await apiJson("/api/v1/proxy/relaunch-elevated", { method: "POST", body: {} });
+      showToast("正在以管理员身份重启并自动开启 TUN 模式...", "accent");
+    } catch (err) {
+      showToast((err as Error)?.message || "提权重启失败", "danger");
+    }
+  }, [apiMode, nodes, showToast]);
+
+  const handleProxyToggle = useCallback(() => {
+    if (proxyStatus?.running) void handleProxyStop();
+    else void handleProxyStart();
+  }, [handleProxyStart, handleProxyStop, proxyStatus?.running]);
+
+  const handleProxyReload = useCallback(async () => {
+    if (!apiMode) {
+      showToast("已热重载本地代理配置（演示模式）", "ok");
+      return;
+    }
+    setProxyBusy(true);
+    try {
+      const res = await apiJson<{ reloaded?: boolean; proxy?: ProxyStatusSnapshot }>("/api/v1/proxy/reload", {
+        method: "POST",
+        body: {},
+      });
+      if (res.proxy) setProxyStatus(res.proxy);
+      showToast(res.reloaded ? "已热重载最新节点与分流规则" : "内置代理当前未运行", "ok");
+    } catch (err) {
+      showToast((err as Error)?.message || "热重载配置失败", "danger");
+    } finally {
+      setProxyBusy(false);
+    }
+  }, [apiMode, showToast]);
+
+  const handleProxyUpdateSettings = useCallback(
+    async (patch: Record<string, unknown>) => {
+      if (!apiMode) {
+        setProxyStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                mode: (patch.mode as string | undefined) ?? prev.mode,
+                mixed_port: (patch.mixed_port as number | undefined) ?? prev.mixed_port,
+                settings: { ...prev.settings, ...patch },
+              }
+            : prev
+        );
+        showToast("已更新代理设置（演示模式）", "ok");
+        return;
+      }
+      setProxyBusy(true);
+      try {
+        const snap = await apiJson<ProxyStatusSnapshot>("/api/v1/proxy/settings", {
+          method: "PATCH",
+          body: patch,
+        });
+        setProxyStatus(snap);
+        showToast("代理运行设置已生效", "ok");
+      } catch (err) {
+        showToast((err as Error)?.message || "更新代理设置失败", "danger");
+      } finally {
+        setProxyBusy(false);
+      }
+    },
+    [apiMode, showToast]
+  );
+
+  const handleProxySelect = useCallback(
+    async (group: string, name: string) => {
+      if (!apiMode) {
+        setProxyStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                active_node: group === "Personal VPN" ? name : prev.active_node,
+                groups: prev.groups.map((g) => (g.name === group ? { ...g, now: name } : g)),
+              }
+            : prev
+        );
+        showToast(`已切换 ${group} → ${name}`, "ok");
+        return;
+      }
+      try {
+        const snap = await apiJson<ProxyStatusSnapshot>("/api/v1/proxy/select", {
+          method: "POST",
+          body: { group, name },
+        });
+        setProxyStatus(snap);
+        showToast(`已切换 ${group} → ${name}`, "ok");
+      } catch (err) {
+        showToast((err as Error)?.message || "切换出站节点失败", "danger");
+      }
+    },
+    [apiMode, showToast]
+  );
+
+  const handleProxyTestDelay = useCallback(
+    async (group: string) => {
+      if (!apiMode) {
+        showToast("延迟测试完成（演示模式）", "ok");
+        return;
+      }
+      try {
+        await apiJson("/api/v1/proxy/delay", { method: "POST", body: { group } });
+        await refreshProxyStatus();
+        showToast(`已完成「${group}」节点延迟测试`, "ok");
+      } catch (err) {
+        showToast((err as Error)?.message || "节点延迟测试失败", "warn");
+      }
+    },
+    [apiMode, refreshProxyStatus, showToast]
+  );
+
+  const handleProxyRefreshConnections = useCallback(async () => {
+    if (!apiMode) return;
+    setProxyConnectionsLoading(true);
+    try {
+      const res = await apiJson<{ connections?: ProxyConnectionItem[] }>("/api/v1/proxy/connections");
+      setProxyConnections(res.connections ?? []);
+    } catch {
+      // ignore
+    } finally {
+      setProxyConnectionsLoading(false);
+    }
+  }, [apiMode]);
+
+  const handleProxyCloseConnections = useCallback(
+    async (id?: string) => {
+      if (!apiMode) return;
+      try {
+        await apiJson("/api/v1/proxy/connections/close", { method: "POST", body: id ? { id } : {} });
+        await handleProxyRefreshConnections();
+        showToast(id ? "已断开指定连接" : "已断开全部活跃连接", "accent");
+      } catch (err) {
+        showToast((err as Error)?.message || "断开连接失败", "danger");
+      }
+    },
+    [apiMode, handleProxyRefreshConnections, showToast]
+  );
+
+  const handleProxyInstallCore = useCallback(async () => {
+    if (!apiMode) {
+      showToast("演示模式无需下载内核", "accent");
+      return;
+    }
+    setInstallingCore(true);
+    try {
+      const res = await apiJson<{ proxy?: ProxyStatusSnapshot }>("/api/v1/proxy/core/install", {
+        method: "POST",
+        body: {},
+      });
+      if (res.proxy) setProxyStatus(res.proxy);
+      else await refreshProxyStatus();
+      showToast("开源 Mihomo 内核已安装并通过 SHA-256 校验", "ok");
+    } catch (err) {
+      showToast((err as Error)?.message || "安装 Mihomo 内核失败", "danger");
+    } finally {
+      setInstallingCore(false);
+    }
+  }, [apiMode, refreshProxyStatus, showToast]);
+
+  const handleCopyTerminalProxy = useCallback(() => {
+    const port = proxyStatus?.mixed_port ?? 7897;
+    const cmd = isMac
+      ? proxyStatus?.terminal_commands?.bash ||
+        `export http_proxy=http://127.0.0.1:${port} https_proxy=http://127.0.0.1:${port} all_proxy=socks5://127.0.0.1:${port}`
+      : proxyStatus?.terminal_commands?.powershell ||
+        `$env:HTTP_PROXY="http://127.0.0.1:${port}"; $env:HTTPS_PROXY="http://127.0.0.1:${port}"; $env:ALL_PROXY="socks5://127.0.0.1:${port}"`;
+    navigator.clipboard?.writeText(cmd).catch(() => {});
+    showToast(isMac ? "已复制终端代理命令（Bash/Zsh）" : "已复制终端代理命令（PowerShell）", "ok");
+  }, [isMac, proxyStatus, showToast]);
 
   // Window maximize state listener
   useEffect(() => {
@@ -1554,14 +2003,18 @@ export function App() {
           activeView={view}
           collapsed={sidebarCollapsed}
           isMac={isMac}
+          nodes={nodes}
           nodeCount={nodes.length}
           deviceCount={devices.length}
           pendingCount={pendingCount}
           gateBlocked={gateBlocked}
           logOpen={logOpen}
           hasUpdate={Boolean(updateState.result?.has_update)}
+          proxyStatus={proxyStatus}
+          proxyBusy={proxyBusy}
           lang={lang}
           onSelectView={setView}
+          onToggleProxy={handleProxyToggle}
           onToggleLogs={() => setLogOpen((v) => !v)}
           onOpenSettings={() => setSettingsOpen(true)}
           onStartDragging={handleStartDragging}
@@ -1662,6 +2115,39 @@ export function App() {
                     setNodeModalOpen(true);
                   }}
                 />
+              ) : view === "proxy" ? (
+                <ProxyView
+                  proxy={proxyStatus}
+                  nodes={nodes}
+                  devices={devices}
+                  busy={proxyBusy}
+                  installingCore={installingCore}
+                  probingAll={probingAll}
+                  probingNodes={probingNodes}
+                  connections={proxyConnections}
+                  connectionsLoading={proxyConnectionsLoading}
+                  isMac={isMac}
+                  lang={lang}
+                  onStart={() => void handleProxyStart()}
+                  onStop={() => void handleProxyStop()}
+                  onReload={() => void handleProxyReload()}
+                  onUpdateSettings={handleProxyUpdateSettings}
+                  onSetTakeover={handleProxyTakeover}
+                  onRelaunchElevated={handleRelaunchElevated}
+                  onSelectProxy={(group, name) => void handleProxySelect(group, name)}
+                  onTestDelay={handleProxyTestDelay}
+                  onProbeAll={handleProbeAll}
+                  onProbeNode={handleProbeSingle}
+                  onRefreshConnections={() => void handleProxyRefreshConnections()}
+                  onCloseConnections={(id) => void handleProxyCloseConnections(id)}
+                  onInstallCore={() => void handleProxyInstallCore()}
+                  onCopyTerminalCommand={handleCopyTerminalProxy}
+                  onOpenRouting={() => setView("routing")}
+                  onOpenProxySettings={() => {
+                    setSettingsTab("proxy");
+                    setSettingsOpen(true);
+                  }}
+                />
               ) : view === "nodes" ? (
                 <NodesView
                   nodes={nodes}
@@ -1720,13 +2206,19 @@ export function App() {
                   onSaveRouting={async (cfg) => {
                     if (apiMode) {
                       try {
-                        const res = await apiJson<{ routing?: RoutingConfig; workspace?: WorkspaceSnapshot }>(
-                          "/api/v1/routing",
-                          { method: "POST", body: cfg }
-                        );
+                        const res = await apiJson<{
+                          routing?: RoutingConfig;
+                          proxy_reloaded?: boolean;
+                          workspace?: WorkspaceSnapshot;
+                        }>("/api/v1/routing", { method: "POST", body: cfg });
                         if (res.workspace) applyWorkspaceSnapshot(res.workspace);
                         else if (res.routing) setRouting(res.routing);
-                        showToast("分流规则已保存，将在所有客户端导出与订阅中自动生效", "ok");
+                        if (res.proxy_reloaded) {
+                          void refreshProxyStatus();
+                          showToast("分流规则已保存并自动热重载到本机内置代理", "ok");
+                        } else {
+                          showToast("分流规则已保存，将在内置代理、客户端导出与订阅中自动生效", "ok");
+                        }
                       } catch (err) {
                         showToast((err as Error)?.message || "保存分流规则失败", "danger");
                       }
@@ -2055,11 +2547,16 @@ export function App() {
           open={settingsOpen}
           tab={settingsTab}
           settings={settings}
+          proxyStatus={proxyStatus}
+          proxyBusy={proxyBusy}
+          installingCore={installingCore}
           updateState={updateState}
           cachedAuthCommand={cachedAuthCommand}
           lang={lang}
           onSwitchTab={setSettingsTab}
           onPatchSettings={(patch, toastKey) => void handlePatchSettings(patch, toastKey)}
+          onUpdateProxySettings={handleProxyUpdateSettings}
+          onInstallProxyCore={handleProxyInstallCore}
           onGenerateSshKey={handleGenerateSshKey}
           onCheckUpdates={checkForUpdates}
           onDownloadUpdate={handleDownloadUpdate}

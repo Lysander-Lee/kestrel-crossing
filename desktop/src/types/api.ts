@@ -1,6 +1,6 @@
-export type ViewKey = "workspace" | "nodes" | "devices" | "routing" | "changes" | "backups";
+export type ViewKey = "workspace" | "proxy" | "nodes" | "devices" | "routing" | "changes" | "backups";
 export type ChangesTab = "plans" | "migration";
-export type SettingsTab = "general" | "network" | "updates";
+export type SettingsTab = "general" | "proxy" | "network" | "updates";
 export type ThemePreference = "system" | "light" | "dark";
 export type NodeClassifyBy = "group" | "region" | "flat";
 export type NodeProtocol = "vless-reality" | "hysteria2" | "wireguard";
@@ -275,4 +275,87 @@ export interface IpLookupResult {
   org?: string;
   suggested_name?: string;
   suggested_ssh_user?: string;
+}
+
+export interface ProxyCoreInfo {
+  available: boolean;
+  path: string | null;
+  source: "managed" | "bundled" | "env-override" | "system-installed" | string | null;
+  version: string | null;
+  mmdb_path: string | null;
+  wintun_path?: string | null;
+  is_elevated?: boolean;
+  managed_dir: string;
+}
+
+export interface ProxySettings {
+  mixed_port: number;
+  allow_lan: boolean;
+  mode: "rule" | "global" | "direct" | string;
+  system_proxy: boolean;
+  tun_enabled?: boolean;
+  tun_stack?: "mixed" | "system" | "gvisor" | string;
+  identity_device_id: string | null;
+  selected_choices: Record<string, string>;
+  bypass_domains: string[];
+}
+
+export interface ProxyGroupMember {
+  name: string;
+  type: string;
+  delay_ms: number | null;
+}
+
+export interface ProxyGroupInfo {
+  name: string;
+  type: string;
+  selectable: boolean;
+  now: string;
+  members: ProxyGroupMember[];
+}
+
+export interface ProxyConnectionItem {
+  id: string;
+  target: string;
+  network: string;
+  rule: string;
+  rule_payload: string;
+  chains: string[];
+  upload: number;
+  download: number;
+  start: string;
+}
+
+export interface ProxyStatusSnapshot {
+  ok: boolean;
+  running: boolean;
+  lifecycle: "stopped" | "running" | "degraded" | string;
+  mixed_port: number;
+  mode: "rule" | "global" | "direct" | string;
+  system_proxy_active: boolean;
+  tun_active?: boolean;
+  is_elevated?: boolean;
+  started_at: number | null;
+  core_version: string | null;
+  core: ProxyCoreInfo;
+  settings: ProxySettings;
+  os_proxy?: {
+    enabled: boolean;
+    server: string;
+    bypass: string;
+  };
+  foreign_proxy_warning: string | null;
+  last_error: string | null;
+  groups: ProxyGroupInfo[];
+  active_node: string | null;
+  upload_total: number;
+  download_total: number;
+  up_bps: number;
+  down_bps: number;
+  active_connections: number;
+  terminal_commands?: {
+    powershell: string;
+    bash: string;
+    cmd: string;
+  };
 }
