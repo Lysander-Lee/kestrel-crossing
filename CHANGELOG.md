@@ -2,6 +2,15 @@
 
 All notable changes to **Kestrel Crossing** will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Real Plan Diffs, Persisted Cancellation & Remote Uninstall (Stage 1)**: Computed deterministic field-level plan `diffs` and UTC timestamps for `install` / `uninstall` plans, persisted plan cancellation in SQLite (`POST /api/v1/plans/:digest/cancel`), exposed an R3 remote service uninstall action in `NodeDrawer`, and hid the unimplemented migration placeholder tab.
+- **Pure-Rust Encrypted Backups & Cross-Device Restore (Stage 2, ADR-006 / ADR-008)**: Implemented built-in `age` (X25519 + optional passphrase) encryption, independent Ed25519 source signing, SQLite Online Backup integrity checks, offline recovery kit export, isolated sandbox dry-run verification, and cross-device restore with target DPAPI/Keychain secret re-sealing.
+- **Multi-Protocol Per-Device Identity Management (Stage 3)**: Added persistent many-to-many device-to-node binding with independent VLESS UUIDs, Hysteria2 passwords, and WireGuard multi-peer public keys (ADR-006 client-key custody preferred), upgraded embedded `sing-box` and `WireGuard` remote agents for multi-user / multi-peer convergence with backward-compatible defaults, and enabled per-device subscription / QR export.
+- **Unified Multi-Client Routing Rules (Stage 4)**: Added a canonical routing rule editor (presets, service groups, custom rule priority & batch paste) compiling to **Clash Meta (`.yaml`)**, **sing-box 1.14.5 (`.json`)**, and **Shadowrocket (`.conf`)**, plus `?format=singbox` / `?format=shadowrocket-conf` negotiation in the local subscription server.
+- **CI & Offline Agent Contract Tests**: Added `.github/workflows/ci.yml` (Windows + macOS typecheck, Rust tests, and Python offline agent tests).
+
 ## [0.1.1] - 2026-11-26
 
 ### Fixed

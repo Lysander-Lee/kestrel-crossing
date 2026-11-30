@@ -64,6 +64,8 @@ pub struct WorkspaceSnapshot {
     pub plans: Vec<Value>,
     pub migration: Value,
     pub backups: Vec<Value>,
+    pub authority: Value,
+    pub routing: Value,
     pub logs: Vec<Value>,
     pub settings: Value,
     pub warnings: Vec<String>,
@@ -527,7 +529,7 @@ pub fn load_workspace_snapshot(
                         converged_count += 1;
                         "applied"
                     }
-                    Some("reconciled") | Some("expired") | Some("rolled_back") => "cancelled",
+                    Some("cancelled") | Some("reconciled") | Some("expired") | Some("rolled_back") => "cancelled",
                     _ => "pending",
                 };
                 let proto = plan_obj
@@ -565,6 +567,28 @@ pub fn load_workspace_snapshot(
                         None => format!("部署收敛 {node_id} ({proto} · r{rev})"),
                     }
                 };
+                let created_ts = plan_obj
+                    .get("created_at")
+                    .and_then(|v| v.as_u64())
+                    .or_else(|| {
+                        plan_obj
+                            .get("observation")
+                            .and_then(|o| o.get("observed_at"))
+                            .and_then(|v| v.as_u64())
+                    })
+                    .unwrap_or(0);
+                let diffs = plan_obj
+                    .get("diffs")
+                    .and_then(|v| v.as_array())
+                    .filter(|arr| !arr.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        compute_plan_diffs(
+                            plan_obj.get("spec").unwrap_or(&Value::Null),
+                            plan_obj.get("observation").unwrap_or(&Value::Null),
+                            &action,
+                        )
+                    });
                 plans.push(json!({
                     "id": format!("{action}-{}", &digest[..8.min(digest.len())]),
                     "nodeId": node_id,
@@ -572,31 +596,43 @@ pub fn load_workspace_snapshot(
                     "action": action,
                     "risk": if action == "uninstall" { "R3" } else { "R2" },
                     "status": plan_status,
-                    "createdAt": "",
+                    "createdAt": format_unix_short(created_ts),
+                    "createdAtUnix": created_ts,
                     "summary": summary,
                     "digest": digest,
-                    "diffs": [],
+                    "diffs": diffs,
                 }));
             }
         }
     }
 
+    plans.sort_by(|a, b| {
+        let ta = a.get("createdAtUnix").and_then(|v| v.as_u64()).unwrap_or(0);
+        let tb = b.get("createdAtUnix").and_then(|v| v.as_u64()).unwrap_or(0);
+        tb.cmp(&ta)
+    });
+
     let groups = compute_groups(&nodes);
     let settings = load_settings(ws);
+    let (generation, backups, authority) = crate::backup::load_backups_view(ws);
+    let devices = crate::devices::load_devices_view(ws);
+    let routing = serde_json::to_value(crate::routing::load_routing_config(ws)).unwrap_or(Value::Null);
     Ok(WorkspaceSnapshot {
         demo_mode: false,
         workspace_path: ws.to_string_lossy().to_string(),
         workspace_kind: "multi-node".to_string(),
         gate_blocked: blocked_node_id.is_some(),
         blocked_node_id,
-        generation: 1,
+        generation,
         converged_count,
         groups,
         nodes,
-        devices: vec![],
+        devices,
         plans,
         migration: Value::Null,
-        backups: vec![],
+        backups,
+        authority,
+        routing,
         logs: logs.to_vec(),
         settings,
         warnings: vec![],
@@ -751,7 +787,32 @@ pub fn create_node_in_workspace(
         let map = spec.as_object_mut().expect("object");
         map.insert("skip_cert_verify".to_string(), json!(true));
         map.insert("client_key_ref".to_string(), serde_json::to_value(&client_ref).map_err(|e| e.to_string())?);
-    } else if protocol != "wireguard" {
+    } else if protocol == "wireguard" {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine;
+        let (srv_priv_b64, srv_pub_b64) = crate::devices::generate_ephemeral_wg_keypair();
+        let (_def_peer_priv, def_peer_pub) = crate::devices::generate_ephemeral_wg_keypair();
+        let srv_priv_bytes = STANDARD
+            .decode(srv_priv_b64.as_str())
+            .map_err(|_| "生成 WireGuard 服务端私钥失败。".to_string())?;
+        let srv_ref = SecretRef {
+            logical_key_id: format!("{node_id}-wg-server"),
+            version: 1,
+            kind: "wireguard-server-private-key".to_string(),
+            fingerprint: Some(srv_pub_b64.clone()),
+            custody: "local".to_string(),
+        };
+        store.put_active(&srv_ref, &srv_priv_bytes)?;
+        let mut octet_byte = [0u8; 1];
+        rand::thread_rng().fill_bytes(&mut octet_byte);
+        let subnet_octet = 10u8 + (octet_byte[0] % 220);
+        let map = spec.as_object_mut().expect("object");
+        map.insert("server_address".to_string(), json!(format!("10.203.{subnet_octet}.1/24")));
+        map.insert("peer_address".to_string(), json!(format!("10.203.{subnet_octet}.2/32")));
+        map.insert("server_public_key".to_string(), json!(srv_pub_b64));
+        map.insert("peer_public_key".to_string(), json!(def_peer_pub));
+        map.insert("secret_ref".to_string(), serde_json::to_value(&srv_ref).map_err(|e| e.to_string())?);
+    } else {
         return Err(format!("暂不支持协议 {protocol}。"));
     }
 
@@ -944,7 +1005,189 @@ pub fn delete_node_in_workspace(
             }
         }
     }
+    crate::devices::remove_node_from_devices(ws, node_id);
     std::fs::remove_dir_all(&node_dir).map_err(|e| format!("删除节点目录失败: {e}"))
+}
+
+pub fn format_unix_short(ts: u64) -> String {
+    if ts == 0 {
+        return String::new();
+    }
+    // Pure std UTC YYYY-MM-DD HH:MM formatting (civil date from days since epoch).
+    let days = (ts / 86_400) as i64;
+    let rem = ts % 86_400;
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+}
+
+pub fn compute_plan_diffs(spec: &Value, obs: &Value, action: &str) -> Vec<Value> {
+    let mut diffs = Vec::new();
+    let guest = obs.get("guest").unwrap_or(&Value::Null);
+    let owner = guest.get("owner").filter(|v| v.is_object());
+    let owner_cfg = owner.and_then(|o| o.get("config"));
+    let owner_node_id = owner
+        .and_then(|o| o.get("node_id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let port_listening = guest
+        .get("port_listening")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let desired_node = spec.get("node_id").and_then(|v| v.as_str()).unwrap_or("");
+    let desired_proto = spec.get("protocol").and_then(|v| v.as_str()).unwrap_or("wireguard");
+    let desired_port = spec.get("listen_port").and_then(|v| v.as_u64()).unwrap_or(443);
+    let desired_sni = spec.get("sni").and_then(|v| v.as_str()).unwrap_or("");
+    let desired_cidr = spec.get("source_cidr").and_then(|v| v.as_str()).unwrap_or("0.0.0.0/0");
+    let desired_snat = spec.get("ipv4_egress").and_then(|v| v.as_bool()).unwrap_or(true);
+    let desired_rev = spec.get("revision").and_then(|v| v.as_str()).unwrap_or("");
+    let desired_devices_digest = spec.get("devices_digest").and_then(|v| v.as_str()).unwrap_or("");
+
+    if action == "uninstall" {
+        diffs.push(json!({
+            "field": "remote.service",
+            "before": if port_listening { format!("running ({desired_proto}:{desired_port})") } else if owner.is_some() { "installed (stopped)".to_string() } else { "not installed".to_string() },
+            "after": "stopped & removed",
+        }));
+        diffs.push(json!({
+            "field": "remote.firewall",
+            "before": if owner.is_some() { format!("nftables ({desired_cidr})") } else { "(none)".to_string() },
+            "after": "table purged",
+        }));
+        diffs.push(json!({
+            "field": "remote.owner",
+            "before": if owner_node_id.is_empty() { "(unmanaged)" } else { owner_node_id },
+            "after": "(cleared)",
+        }));
+        return diffs;
+    }
+
+    if owner_node_id != desired_node {
+        diffs.push(json!({
+            "field": "remote.owner",
+            "before": if owner_node_id.is_empty() { "(unmanaged)" } else { owner_node_id },
+            "after": desired_node,
+        }));
+    }
+
+    let obs_rev = owner
+        .and_then(|o| o.get("revision"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("(none)");
+    if !desired_rev.is_empty() && obs_rev != desired_rev {
+        diffs.push(json!({
+            "field": "desired.revision",
+            "before": obs_rev,
+            "after": desired_rev,
+        }));
+    }
+
+    let obs_proto = owner_cfg
+        .and_then(|c| c.get("protocol"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("(none)");
+    if obs_proto != desired_proto {
+        diffs.push(json!({
+            "field": "transport.protocol",
+            "before": obs_proto,
+            "after": desired_proto,
+        }));
+    }
+
+    let obs_port = owner_cfg
+        .and_then(|c| c.get("listen_port"))
+        .and_then(|v| v.as_u64())
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "(none)".to_string());
+    if obs_port != desired_port.to_string() {
+        diffs.push(json!({
+            "field": "transport.listen_port",
+            "before": obs_port,
+            "after": desired_port.to_string(),
+        }));
+    }
+
+    if desired_proto != "wireguard" {
+        let obs_sni = owner_cfg
+            .and_then(|c| c.get("sni"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("(none)");
+        if obs_sni != desired_sni {
+            diffs.push(json!({
+                "field": "tls.sni",
+                "before": obs_sni,
+                "after": if desired_sni.is_empty() { "(none)" } else { desired_sni },
+            }));
+        }
+    }
+
+    let obs_cidr = owner_cfg
+        .and_then(|c| c.get("source_cidr"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("(none)");
+    if obs_cidr != desired_cidr {
+        diffs.push(json!({
+            "field": "firewall.source_cidr",
+            "before": obs_cidr,
+            "after": desired_cidr,
+        }));
+    }
+
+    if desired_proto == "wireguard" {
+        let obs_snat = owner_cfg
+            .and_then(|c| c.get("ipv4_egress"))
+            .and_then(|v| v.as_bool())
+            .map(|b| if b { "enabled" } else { "disabled" })
+            .unwrap_or("(none)");
+        let next_snat = if desired_snat { "enabled" } else { "disabled" };
+        if obs_snat != next_snat {
+            diffs.push(json!({
+                "field": "firewall.ipv4_snat",
+                "before": obs_snat,
+                "after": next_snat,
+            }));
+        }
+    }
+
+    let obs_users_hash = owner_cfg
+        .and_then(|c| c.get("users_hash").or_else(|| c.get("peers_hash")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if !desired_devices_digest.is_empty() && obs_users_hash != desired_devices_digest {
+        diffs.push(json!({
+            "field": "devices.credentials",
+            "before": if obs_users_hash.is_empty() { "default" } else { &obs_users_hash[..12.min(obs_users_hash.len())] },
+            "after": &desired_devices_digest[..12.min(desired_devices_digest.len())],
+        }));
+    }
+
+    if !port_listening {
+        diffs.push(json!({
+            "field": "service.listening",
+            "before": "inactive",
+            "after": format!("active (:{desired_port})"),
+        }));
+    }
+
+    if diffs.is_empty() {
+        diffs.push(json!({
+            "field": "reconcile.state",
+            "before": "converged",
+            "after": format!("re-verify ({desired_rev})"),
+        }));
+    }
+    diffs
 }
 
 pub fn build_immutable_plan(
@@ -986,10 +1229,12 @@ pub fn build_immutable_plan(
         "implementation_digest": impl_digest,
     });
     let digest = sha256_hex(canonical_json(&payload).as_bytes());
+    let diffs = compute_plan_diffs(&payload["spec"], &payload["observation"], action);
     let mut plan = payload;
-    plan.as_object_mut()
-        .expect("object")
-        .insert("digest".to_string(), json!(digest));
+    let obj = plan.as_object_mut().expect("object");
+    obj.insert("digest".to_string(), json!(digest));
+    obj.insert("created_at".to_string(), json!(now));
+    obj.insert("diffs".to_string(), json!(diffs));
     atomic_write_json(&node_dir.join(format!("plan-{digest}.json")), &plan)?;
     Ok(plan)
 }

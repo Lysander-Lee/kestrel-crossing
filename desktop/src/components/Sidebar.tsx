@@ -4,6 +4,7 @@ import {
   LayoutGrid,
   Lock,
   Monitor,
+  Route,
   Server,
   Settings,
   Terminal,
@@ -55,6 +56,7 @@ export function Sidebar({
     { key: "workspace", labelKey: "nav.workspace", icon: <LayoutGrid className="w-4 h-4 shrink-0" /> },
     { key: "nodes", labelKey: "nav.nodes", icon: <Server className="w-4 h-4 shrink-0" />, badge: nodeCount },
     { key: "devices", labelKey: "nav.devices", icon: <Monitor className="w-4 h-4 shrink-0" />, badge: deviceCount },
+    { key: "routing", labelKey: "nav.routing", icon: <Route className="w-4 h-4 shrink-0" /> },
     {
       key: "changes",
       labelKey: "nav.changes",

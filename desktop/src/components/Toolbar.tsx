@@ -36,6 +36,8 @@ interface ToolbarProps {
   onCopySubUrl: () => void;
   onImportToClient: (clientKey: string) => void;
   onExportClash: () => void;
+  onExportSingbox: () => void;
+  onExportShadowrocketConf: () => void;
   onPrewarmSub: () => void;
   onWinMinimize: () => void;
   onWinToggleMaximize: () => void;
@@ -63,6 +65,8 @@ export function Toolbar({
   onCopySubUrl,
   onImportToClient,
   onExportClash,
+  onExportSingbox,
+  onExportShadowrocketConf,
   onPrewarmSub,
   onWinMinimize,
   onWinToggleMaximize,
@@ -112,6 +116,7 @@ export function Toolbar({
     workspace: translate(lang, "toolbar.title.workspace"),
     nodes: translate(lang, "toolbar.title.nodes"),
     devices: translate(lang, "toolbar.title.devices"),
+    routing: translate(lang, "toolbar.title.routing"),
     changes: translate(lang, "toolbar.title.changes"),
     backups: translate(lang, "toolbar.title.backups"),
   };
@@ -460,6 +465,40 @@ export function Toolbar({
                   <Download className="w-4 h-4" />
                 </span>
                 <span>{translate(lang, "import.downloadYaml")}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setImportOpen(false);
+                  onExportSingbox();
+                }}
+                className="import-item btn-spring"
+              >
+                <span
+                  className="w-7 h-7 rounded-lg flex items-center justify-center shrink-0"
+                  style={{ background: "var(--badge-bg)", color: "var(--body-foreground)" }}
+                >
+                  <Download className="w-4 h-4" />
+                </span>
+                <span>{translate(lang, "import.downloadSingbox")}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setImportOpen(false);
+                  onExportShadowrocketConf();
+                }}
+                className="import-item btn-spring"
+              >
+                <span
+                  className="w-7 h-7 rounded-lg flex items-center justify-center shrink-0"
+                  style={{ background: "var(--badge-bg)", color: "var(--body-foreground)" }}
+                >
+                  <Download className="w-4 h-4" />
+                </span>
+                <span>{translate(lang, "import.downloadSrConf")}</span>
               </button>
             </div>
           ) : null}

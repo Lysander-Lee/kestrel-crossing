@@ -13,16 +13,18 @@ import { isMacOS } from "./lib/platform";
 import { formatRevision, getNodeGroups, getProtocolMeta } from "./lib/region";
 import {
   AppSettings,
+  AuthorityPublic,
   BackupItem,
-  ChangesTab,
   DeviceItem,
   LogEntry,
-  MigrationState,
   NodeClassifyBy,
   NodeItem,
   NodeShareUri,
   PlanItem,
   ProbeNodeResult,
+  RestorePreview,
+  RoutingConfig,
+  RoutingPreviewResult,
   SettingsTab,
   SubscriptionStatus,
   ToastMessage,
@@ -33,12 +35,13 @@ import {
 } from "./types/api";
 import { BackupsView } from "./views/BackupsView";
 import { ChangesView } from "./views/ChangesView";
-import { DeviceModal } from "./views/DeviceModal";
+import { DeviceFormSubmit, DeviceModal } from "./views/DeviceModal";
 import { DevicesView } from "./views/DevicesView";
 import { NodeDrawer } from "./views/NodeDrawer";
 import { NodeFormSubmit, NodeModal } from "./views/NodeModal";
 import { NodesView } from "./views/NodesView";
 import { QrModal, QrModalData } from "./views/QrModal";
+import { createDefaultRoutingConfig, RoutingView } from "./views/RoutingView";
 import { SettingsModal, UpdatePanelState } from "./views/SettingsModal";
 import { WorkspaceView } from "./views/WorkspaceView";
 
@@ -112,7 +115,6 @@ export function App() {
   const [isMaximized, setIsMaximized] = useState(false);
 
   const [view, setView] = useState<ViewKey>("workspace");
-  const [changesTab, setChangesTab] = useState<ChangesTab>("plans");
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedPlanId, setSelectedPlanId] = useState<string | null>(null);
 
@@ -130,8 +132,10 @@ export function App() {
   const [nodes, setNodes] = useState<NodeItem[]>([]);
   const [devices, setDevices] = useState<DeviceItem[]>([]);
   const [plans, setPlans] = useState<PlanItem[]>([]);
-  const [migration, setMigration] = useState<MigrationState | null>(null);
   const [backups, setBackups] = useState<BackupItem[]>([]);
+  const [authority, setAuthority] = useState<AuthorityPublic | undefined>(undefined);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [routing, setRouting] = useState<RoutingConfig>(() => createDefaultRoutingConfig("bypass-cn-lan"));
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [settings, setSettings] = useState<AppSettings>(getInitialSettings);
 
@@ -145,6 +149,7 @@ export function App() {
   const [nodeModalOpen, setNodeModalOpen] = useState(false);
   const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
   const [deviceModalOpen, setDeviceModalOpen] = useState(false);
+  const [editingDeviceId, setEditingDeviceId] = useState<string | null>(null);
   const [qrModalData, setQrModalData] = useState<QrModalData | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
@@ -208,8 +213,9 @@ export function App() {
     setNodes(snap.nodes);
     setDevices(snap.devices || []);
     setPlans(snap.plans || []);
-    setMigration(snap.migration ?? null);
     setBackups(snap.backups || []);
+    setAuthority(snap.authority);
+    if (snap.routing) setRouting(snap.routing);
     if (Array.isArray(snap.logs)) setLogs(snap.logs);
     if (snap.settings) {
       setSettings((prev) => ({ ...prev, ...snap.settings }));
@@ -405,7 +411,7 @@ export function App() {
   );
 
   const startLocalSubService = useCallback(
-    async (silent: boolean, clientKeyOverride?: string | null, allowLan = false) => {
+    async (silent: boolean, clientKeyOverride?: string | null, allowLan = false, deviceId?: string | null) => {
       const targetClient = clientKeyOverride === undefined ? subClientKey : clientKeyOverride;
       if (apiMode) {
         const res = await apiJson<{
@@ -419,11 +425,12 @@ export function App() {
         }>("/api/v1/subscription/start", {
           method: "POST",
           body: {
-            group: importScope,
+            group: deviceId ? "all" : importScope,
             ttl: Number(settings.subTtl) || 180,
             strategy: settings.clashMode,
             client: targetClient,
             lan: allowLan,
+            device_id: deviceId || undefined,
           },
         });
         setSubUrl(res.url);
@@ -656,6 +663,57 @@ export function App() {
     a.click();
     URL.revokeObjectURL(a.href);
     showToast(`已导出脱敏 Mihomo 配置（${scopeLabel}）`, "ok");
+  };
+
+  const handleExportSingbox = async () => {
+    const targetNodes = getImportNodes();
+    if (!targetNodes.length) {
+      showToast("当前工作区无节点可导出", "warn");
+      return;
+    }
+    const scopeLabel = importScope === "all" ? "全部分组" : `仅「${importScope}」`;
+    const filename = importScope === "all" ? "kestrel-singbox.json" : `kestrel-singbox-${importScope}.json`;
+    if (apiMode) {
+      try {
+        const url = `/api/v1/export/singbox?group=${encodeURIComponent(importScope || "all")}&strategy=${encodeURIComponent(
+          settings.clashMode || "url-test"
+        )}`;
+        const res = await apiJson<{ json?: string }>(url);
+        const blob = new Blob([res.json || "{}"], { type: "application/json;charset=utf-8" });
+        const objUrl = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = objUrl;
+        a.download = filename;
+        a.click();
+        window.setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
+        showToast(`已导出 sing-box 1.14.5 配置（${scopeLabel}）`, "ok");
+      } catch (err) {
+        showToast((err as Error)?.message || "导出 sing-box 配置失败", "danger");
+      }
+      return;
+    }
+    showToast("演示模式下请先在桌面端运行以导出完整 sing-box 配置", "warn");
+  };
+
+  const handleExportShadowrocketConf = async () => {
+    const filename = "kestrel-shadowrocket.conf";
+    if (apiMode) {
+      try {
+        const res = await apiJson<{ conf?: string }>("/api/v1/export/shadowrocket-conf");
+        const blob = new Blob([res.conf || ""], { type: "text/plain;charset=utf-8" });
+        const objUrl = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = objUrl;
+        a.download = filename;
+        a.click();
+        window.setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
+        showToast("已导出 Shadowrocket 分流规则 (.conf)", "ok");
+      } catch (err) {
+        showToast((err as Error)?.message || "导出 Shadowrocket 规则失败", "danger");
+      }
+      return;
+    }
+    showToast("演示模式下请先在桌面端运行以导出 Shadowrocket 配置", "warn");
   };
 
   const handleOpenSubQr = async () => {
@@ -908,59 +966,98 @@ export function App() {
     showToast(`已移除节点 ${node.name}`, "warn");
   };
 
-  const handleCreatePlanForNode = async (nodeId: string) => {
+  const handleCreatePlanForNode = async (nodeId: string, action: "install" | "uninstall" = "install") => {
     if (gateBlocked) {
       showToast("门禁处于暂停状态，请先执行只读复采", "warn");
       return;
     }
     const node = nodes.find((n) => n.id === nodeId);
     if (!node) return;
+    if (action === "uninstall") {
+      const ok = window.confirm(
+        translate(lang, "drawer.uninstallConfirm", { name: node.name, ip: node.ip })
+      );
+      if (!ok) return;
+    }
     if (apiMode) {
       try {
-        const res = await apiJson<{ plan?: { id?: string }; id?: string; workspace?: WorkspaceSnapshot }>(
+        const res = await apiJson<{ plan?: { id?: string; digest?: string }; id?: string; workspace?: WorkspaceSnapshot }>(
           `/api/v1/nodes/${encodeURIComponent(nodeId)}/plan`,
           {
             method: "POST",
-            body: { action: "install", identity_file: node.sshKeyPath || settings.sshKeyPath || "" },
+            body: { action, identity_file: node.sshKeyPath || settings.sshKeyPath || "" },
           }
         );
         if (res.workspace) applyWorkspaceSnapshot(res.workspace);
-        const planId = res.plan?.id || res.id || selectedPlanId;
+        const planId =
+          res.id ||
+          res.plan?.id ||
+          (res.plan?.digest ? `${action}-${res.plan.digest.slice(0, 8)}` : selectedPlanId);
         setSelectedPlanId(planId);
-        setChangesTab("plans");
         setView("changes");
         showToast(`已生成计划 ${planId}，请核对摘要后批准`, "accent");
       } catch (err) {
-        showToast((err as Error)?.message || "生成部署计划失败", "danger");
+        showToast((err as Error)?.message || "生成变更计划失败", "danger");
       }
       return;
     }
-    const newId = `plan-${Date.now().toString().slice(-6)}`;
+    const newId = `${action}-${Date.now().toString().slice(-6)}`;
     const nextRev = Number(node.revision || 1) + 1;
     setPlans((prev) => [
       {
         id: newId,
         nodeId: node.id,
         nodeName: node.name,
-        action: node.status === "partial" ? "install" : "update",
-        risk: "R2",
+        action,
+        risk: action === "uninstall" ? "R3" : "R2",
         status: "pending",
         createdAt: nowTimeStr().slice(0, 5),
-        summary: `收敛节点配置至 r${nextRev} (${node.sourceCidr})`,
+        summary:
+          action === "uninstall"
+            ? `卸载回收远端节点服务 ${node.name}`
+            : `收敛节点配置至 r${nextRev} (${node.sourceCidr})`,
         digest: "c9d8e7f6a5b4c3d2e1f009182736455463728190aabbccddeeff001122334455",
-        diffs: [
-          { field: "desired.revision", before: String(node.revision), after: String(nextRev) },
-          { field: "nft.udp_source", before: node.sourceCidr, after: node.sourceCidr },
-          { field: "nft.ipv4_snat", before: node.snat ? "enabled" : "disabled", after: node.snat ? "enabled" : "disabled" },
-        ],
+        diffs:
+          action === "uninstall"
+            ? [
+                { field: "remote.service", before: `running (${node.protocol}:${node.port})`, after: "stopped & removed" },
+                { field: "remote.firewall", before: `nftables (${node.sourceCidr})`, after: "table purged" },
+                { field: "remote.owner", before: node.name, after: "(cleared)" },
+              ]
+            : [
+                { field: "desired.revision", before: String(node.revision), after: String(nextRev) },
+                { field: "firewall.source_cidr", before: node.sourceCidr, after: node.sourceCidr },
+                { field: "firewall.ipv4_snat", before: node.snat ? "enabled" : "disabled", after: node.snat ? "enabled" : "disabled" },
+              ],
       },
       ...prev,
     ]);
     setSelectedPlanId(newId);
-    setChangesTab("plans");
     setView("changes");
     appendLog("INFO", "reconcile", `已为 ${node.name} 生成待审批计划 ${newId}`);
     showToast(`已生成计划 ${newId}，请核对摘要后批准`, "accent");
+  };
+
+  const handleCancelPlan = async (planId: string) => {
+    const p = plans.find((x) => x.id === planId);
+    if (!p || p.status !== "pending") return;
+    if (apiMode) {
+      try {
+        const targetDigest = p.digest || p.id;
+        const res = await apiJson<{ workspace?: WorkspaceSnapshot }>(
+          `/api/v1/plans/${encodeURIComponent(targetDigest)}/cancel`,
+          { method: "POST", body: {} }
+        );
+        if (res.workspace) applyWorkspaceSnapshot(res.workspace);
+        showToast(`已取消计划 ${p.id}`, "warn");
+      } catch (err) {
+        showToast((err as Error)?.message || "取消计划失败", "danger");
+      }
+      return;
+    }
+    setPlans((prev) => prev.map((x) => (x.id === planId ? { ...x, status: "cancelled" } : x)));
+    appendLog("WARN", "reconcile", `已取消待审批计划 ${p.id} (${p.nodeName})`);
+    showToast(`已取消计划 ${p.id}`, "warn");
   };
 
   const handleSaveNode = async (data: NodeFormSubmit) => {
@@ -1269,9 +1366,186 @@ export function App() {
     }
   };
 
+  const handleSaveDevice = async (data: DeviceFormSubmit) => {
+    if (apiMode) {
+      try {
+        if (data.editingDeviceId) {
+          const res = await apiJson<{ workspace?: WorkspaceSnapshot }>(
+            `/api/v1/devices/${encodeURIComponent(data.editingDeviceId)}`,
+            {
+              method: "PATCH",
+              body: {
+                name: data.name,
+                platform: data.platform,
+                nodeIds: data.nodeIds,
+                wgPublicKey: data.wgPublicKey || undefined,
+              },
+            }
+          );
+          if (res.workspace) applyWorkspaceSnapshot(res.workspace);
+          setDeviceModalOpen(false);
+          setEditingDeviceId(null);
+          showToast(`已更新设备「${data.name}」并标记受影响节点待收敛`, "ok");
+        } else {
+          const res = await apiJson<{
+            device?: { id: string; name: string };
+            ephemeral_wg_private_key?: string | null;
+            workspace?: WorkspaceSnapshot;
+          }>("/api/v1/devices", {
+            method: "POST",
+            body: {
+              name: data.name,
+              platform: data.platform,
+              nodeIds: data.nodeIds,
+              wgPublicKey: data.wgPublicKey || undefined,
+              generateEphemeralWg: !data.wgPublicKey,
+            },
+          });
+          if (res.workspace) applyWorkspaceSnapshot(res.workspace);
+          setDeviceModalOpen(false);
+          setEditingDeviceId(null);
+          setView("devices");
+          showToast(`已创建设备「${data.name}」，请对绑定节点执行部署计划使其生效`, "ok");
+        }
+      } catch (err) {
+        showToast((err as Error)?.message || "保存设备失败", "danger");
+      }
+      return;
+    }
+
+    const firstNode = data.nodeIds[0] || "";
+    if (data.editingDeviceId) {
+      setDevices((prev) =>
+        prev.map((d) =>
+          d.id === data.editingDeviceId
+            ? { ...d, name: data.name, platform: data.platform, nodeId: firstNode, nodeIds: data.nodeIds }
+            : d
+        )
+      );
+      showToast(`已保存设备 ${data.name}`, "ok");
+    } else {
+      const dev: DeviceItem = {
+        id: `dev-${Date.now().toString().slice(-5)}`,
+        name: data.name,
+        platform: data.platform,
+        nodeId: firstNode,
+        nodeIds: data.nodeIds,
+        tunnelIp: "10.203.219.10/32",
+        status: "online",
+        lastHandshake: "已签发独立凭据",
+        pubKey: data.wgPublicKey || `DevSynthPubKey${Date.now().toString().slice(-6)}0000000000000000000000=`,
+        keyVersion: 1,
+      };
+      setDevices((prev) => [...prev, dev]);
+      showToast(`已创建设备 ${data.name}`, "ok");
+    }
+    setDeviceModalOpen(false);
+    setEditingDeviceId(null);
+    setView("devices");
+  };
+
+  const handleOpenDeviceQr = async (deviceId: string) => {
+    const device = devices.find((d) => d.id === deviceId);
+    if (!device) return;
+    if (apiMode) {
+      try {
+        const started = await startLocalSubService(true, null, true, deviceId);
+        const resolvedUrl = started?.url || buildSubscriptionUrl(null);
+        const lanUrl = started?.lan_url || "";
+        const shadowrocketSubUri = started?.shadowrocket_sub_uri || "";
+        const nodeUris = started?.node_uris || [];
+        const effectiveTtl = started?.remaining_seconds || Number(settings.subTtl) || 180;
+        const displayEndpoint = lanUrl || resolvedUrl;
+        const boundCount = device.nodeIds?.length || nodeUris.length;
+        const summary = `${displayEndpoint}\n\n# 设备专属订阅: ${device.name} (v${device.keyVersion || 1})\n# 绑定节点数: ${boundCount}\n# 独立凭据已注入（吊销本设备不影响其他设备）`;
+        setQrModalData({
+          mode: "subscription",
+          title: translate(lang, "qrModal.deviceTitle", { name: device.name }),
+          paneLabel: translate(lang, "qrModal.subPaneLabel"),
+          paneBadge: translate(lang, "qrModal.paneBadge"),
+          downloadLabel: translate(lang, "qrModal.downloadYaml"),
+          copyLabel: translate(lang, "qrModal.copySub"),
+          qrValue: shadowrocketSubUri || resolvedUrl,
+          meta: `${device.name} · ${effectiveTtl}s 有效 · ${boundCount} 节点`,
+          text: summary,
+          lanUrl,
+          shadowrocketSubUri,
+          nodeUris,
+          scopeLabel: device.name,
+        });
+      } catch (err) {
+        showToast((err as Error)?.message || "生成设备专属订阅失败", "danger");
+      }
+      return;
+    }
+    const node = nodes.find((n) => n.id === device.nodeId);
+    const endpoint = node ? `${node.ip}:${node.port}` : "198.51.100.14:51820";
+    const peerKey = node ? node.wgPub : "SynthServerPubKey00000000000000000000000000=";
+    const conf = `[Interface]\n# Device: ${device.name}\nPrivateKey = <CLIENT_PRIVATE_KEY_SEALED_IN_DEVICE>\nAddress = ${device.tunnelIp}\nDNS = 1.1.1.1\n\n[Peer]\nPublicKey = ${peerKey}\nEndpoint = ${endpoint}\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 25`;
+    setQrModalData({
+      mode: "device",
+      title: translate(lang, "qrModal.deviceTitle", { name: device.name }),
+      paneLabel: translate(lang, "qrModal.paneLabel"),
+      paneBadge: translate(lang, "qrModal.paneBadge"),
+      downloadLabel: translate(lang, "qrModal.downloadConf"),
+      copyLabel: translate(lang, "qrModal.copyConf"),
+      qrValue: conf,
+      meta: `${device.tunnelIp} · ${node ? node.name : ""}`,
+      text: conf,
+      deviceSlug: device.name.toLowerCase().replace(/[^a-z0-9-]+/g, "-"),
+    });
+  };
+
+  const handleRotateDevice = async (deviceId: string) => {
+    const device = devices.find((d) => d.id === deviceId);
+    if (!device || device.status === "revoked") return;
+    if (!window.confirm(translate(lang, "devices.rotateConfirm", { name: device.name }))) return;
+    if (apiMode) {
+      try {
+        const res = await apiJson<{ workspace?: WorkspaceSnapshot }>(
+          `/api/v1/devices/${encodeURIComponent(deviceId)}/rotate`,
+          { method: "POST", body: {} }
+        );
+        if (res.workspace) applyWorkspaceSnapshot(res.workspace);
+        showToast(`已轮换设备「${device.name}」凭据，请对受影响节点执行部署计划`, "ok");
+      } catch (err) {
+        showToast((err as Error)?.message || "轮换设备密钥失败", "danger");
+      }
+      return;
+    }
+    setDevices((prev) =>
+      prev.map((d) => (d.id === deviceId ? { ...d, keyVersion: (d.keyVersion || 1) + 1 } : d))
+    );
+    showToast(`${device.name} 密钥已轮换`, "ok");
+  };
+
+  const handleRevokeDevice = async (deviceId: string) => {
+    const device = devices.find((d) => d.id === deviceId);
+    if (!device || device.status === "revoked") return;
+    if (!window.confirm(translate(lang, "devices.revokeConfirm", { name: device.name }))) return;
+    if (apiMode) {
+      try {
+        const res = await apiJson<{ workspace?: WorkspaceSnapshot }>(
+          `/api/v1/devices/${encodeURIComponent(deviceId)}/revoke`,
+          { method: "POST", body: {} }
+        );
+        if (res.workspace) applyWorkspaceSnapshot(res.workspace);
+        showToast(`已吊销设备「${device.name}」，请对绑定节点执行部署计划从远端移除`, "warn");
+      } catch (err) {
+        showToast((err as Error)?.message || "吊销设备失败", "danger");
+      }
+      return;
+    }
+    setDevices((prev) =>
+      prev.map((d) => (d.id === deviceId ? { ...d, status: "revoked", lastHandshake: "已吊销" } : d))
+    );
+    showToast(`已吊销设备 ${device.name}`, "warn");
+  };
+
   const pendingCount = plans.filter((p) => p.status === "pending").length;
   const activeDrawerNode = view === "nodes" ? nodes.find((n) => n.id === selectedNodeId) || null : null;
   const editingNode = editingNodeId ? nodes.find((n) => n.id === editingNodeId) || null : null;
+  const editingDevice = editingDeviceId ? devices.find((d) => d.id === editingDeviceId) || null : null;
 
   return (
     <div className="h-screen w-screen overflow-hidden m-0 p-0">
@@ -1341,6 +1615,8 @@ export function App() {
             onCopySubUrl={() => void handleCopyImportSubUrl()}
             onImportToClient={(key) => void handleImportToClient(key)}
             onExportClash={() => void handleExportClash()}
+            onExportSingbox={() => void handleExportSingbox()}
+            onExportShadowrocketConf={() => void handleExportShadowrocketConf()}
             onPrewarmSub={prewarmLocalSub}
             onWinMinimize={() => windowBridge?.minimize().catch(() => {})}
             onWinToggleMaximize={() => windowBridge?.toggleMaximize().catch(() => {})}
@@ -1378,7 +1654,6 @@ export function App() {
                   }}
                   onJumpToPlan={(planId) => {
                     setSelectedPlanId(planId);
-                    setChangesTab("plans");
                     setView("changes");
                   }}
                   onViewAllChanges={() => setView("changes")}
@@ -1416,173 +1691,259 @@ export function App() {
                   devices={devices}
                   nodes={nodes}
                   lang={lang}
-                  onAddDevice={() => setDeviceModalOpen(true)}
+                  onAddDevice={() => {
+                    setEditingDeviceId(null);
+                    setDeviceModalOpen(true);
+                  }}
+                  onEditDevice={(id) => {
+                    setEditingDeviceId(id);
+                    setDeviceModalOpen(true);
+                  }}
                   onAddNode={() => {
                     setEditingNodeId(null);
                     setNodeModalOpen(true);
                   }}
-                  onOpenQr={(deviceId) => {
-                    const device = devices.find((d) => d.id === deviceId);
-                    if (!device) return;
-                    const node = nodes.find((n) => n.id === device.nodeId);
-                    const endpoint = node ? `${node.ip}:${node.port}` : "198.51.100.14:51820";
-                    const peerKey = node ? node.wgPub : "SynthServerPubKey00000000000000000000000000=";
-                    const conf = `[Interface]\n# Device: ${device.name}\nPrivateKey = <CLIENT_PRIVATE_KEY_SEALED_IN_DEVICE>\nAddress = ${device.tunnelIp}\nDNS = 1.1.1.1\n\n[Peer]\nPublicKey = ${peerKey}\nEndpoint = ${endpoint}\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 25`;
-                    setQrModalData({
-                      mode: "device",
-                      title: translate(lang, "qrModal.deviceTitle", { name: device.name }),
-                      paneLabel: translate(lang, "qrModal.paneLabel"),
-                      paneBadge: translate(lang, "qrModal.paneBadge"),
-                      downloadLabel: translate(lang, "qrModal.downloadConf"),
-                      copyLabel: translate(lang, "qrModal.copyConf"),
-                      qrValue: conf,
-                      meta: `${device.tunnelIp} · ${node ? node.name : ""}`,
-                      text: conf,
-                      deviceSlug: device.name.toLowerCase().replace(/[^a-z0-9-]+/g, "-"),
-                    });
+                  onOpenQr={(deviceId) => void handleOpenDeviceQr(deviceId)}
+                  onRotateKey={(deviceId) => void handleRotateDevice(deviceId)}
+                  onRevokeDevice={(deviceId) => void handleRevokeDevice(deviceId)}
+                  onJumpToNode={(nodeId) => {
+                    setSelectedNodeId(nodeId);
+                    setView("nodes");
                   }}
-                  onRotateKey={(deviceId) => {
-                    const device = devices.find((d) => d.id === deviceId);
-                    if (!device || device.status === "revoked") return;
-                    setDevices((prev) =>
-                      prev.map((d) =>
-                        d.id === deviceId
-                          ? { ...d, pubKey: `RotatedSynthKey${Math.floor(1000 + Math.random() * 8999)}00000000000000000000=` }
-                          : d
-                      )
-                    );
-                    appendLog("OK", "keys", `已轮换设备 ${device.name} 公钥指纹（私钥仍在端侧生成，不落盘）`);
-                    showToast(`${device.name} 密钥已轮换`, "ok");
+                />
+              ) : view === "routing" ? (
+                <RoutingView
+                  routing={routing}
+                  nodes={nodes}
+                  apiMode={apiMode}
+                  lang={lang}
+                  onSaveRouting={async (cfg) => {
+                    if (apiMode) {
+                      try {
+                        const res = await apiJson<{ routing?: RoutingConfig; workspace?: WorkspaceSnapshot }>(
+                          "/api/v1/routing",
+                          { method: "POST", body: cfg }
+                        );
+                        if (res.workspace) applyWorkspaceSnapshot(res.workspace);
+                        else if (res.routing) setRouting(res.routing);
+                        showToast("分流规则已保存，将在所有客户端导出与订阅中自动生效", "ok");
+                      } catch (err) {
+                        showToast((err as Error)?.message || "保存分流规则失败", "danger");
+                      }
+                      return;
+                    }
+                    setRouting(cfg);
+                    showToast("分流规则已保存（演示模式）", "ok");
                   }}
-                  onRevokeDevice={(deviceId) => {
-                    const device = devices.find((d) => d.id === deviceId);
-                    if (!device || device.status === "revoked") return;
-                    setDevices((prev) =>
-                      prev.map((d) => (d.id === deviceId ? { ...d, status: "revoked", lastHandshake: "已吊销" } : d))
-                    );
-                    appendLog("WARN", "devices", `已吊销设备 ${device.name} (${device.tunnelIp}) 对端授权`);
-                    showToast(`已吊销设备 ${device.name}`, "warn");
+                  onPreviewRouting={async (cfg) => {
+                    if (!apiMode) {
+                      const activeGroups = cfg.serviceGroups.filter((g) => g.enabled);
+                      const activeCustom = cfg.customRules.filter((r) => r.enabled);
+                      const clashRules = [
+                        ...activeCustom.map((r) => `  - ${r.ruleType},${r.value},${r.target}`),
+                        ...(cfg.bypassLan ? ["  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve", "  - DOMAIN-SUFFIX,local,DIRECT"] : []),
+                        ...activeGroups.flatMap((g) => g.domains.slice(0, 3).map((d) => `  - DOMAIN-SUFFIX,${d},${g.target === "DIRECT" || g.target === "REJECT" ? g.target : g.name}`)),
+                        ...(cfg.bypassCn ? ["  - DOMAIN-SUFFIX,cn,DIRECT", "  - GEOIP,CN,DIRECT,no-resolve"] : []),
+                        `  - MATCH,${cfg.finalAction}`,
+                      ];
+                      const sbRules: Array<Record<string, unknown>> = [
+                        { action: "sniff" },
+                        { protocol: "dns", action: "hijack-dns" },
+                        ...activeCustom.map((r) => ({
+                          [r.ruleType === "DOMAIN" ? "domain" : r.ruleType === "DOMAIN-KEYWORD" ? "domain_keyword" : r.ruleType.startsWith("IP-") ? "ip_cidr" : "domain_suffix"]: [r.value],
+                          ...(r.target === "REJECT" ? { action: "reject" } : { outbound: r.target === "DIRECT" ? "direct" : r.target }),
+                        })),
+                        ...(cfg.bypassLan ? [{ ip_is_private: true, outbound: "direct" }] : []),
+                        ...activeGroups.map((g) => ({
+                          domain_suffix: g.domains,
+                          ...(g.target === "REJECT" ? { action: "reject" } : { outbound: g.target === "DIRECT" ? "direct" : g.name }),
+                        })),
+                        ...(cfg.bypassCn ? [{ domain_suffix: ["cn"], outbound: "direct" }] : []),
+                      ];
+                      const srRules = [
+                        ...activeCustom.map((r) => `${r.ruleType},${r.value},${r.target === "DIRECT" || r.target === "REJECT" ? r.target : "PROXY"}`),
+                        ...(cfg.bypassLan ? ["IP-CIDR,192.168.0.0/16,DIRECT,no-resolve", "DOMAIN-SUFFIX,local,DIRECT"] : []),
+                        ...activeGroups.flatMap((g) => g.domains.slice(0, 3).map((d) => `DOMAIN-SUFFIX,${d},${g.target === "DIRECT" || g.target === "REJECT" ? g.target : "PROXY"}`)),
+                        ...(cfg.bypassCn ? ["DOMAIN-SUFFIX,cn,DIRECT", "GEOIP,CN,DIRECT"] : []),
+                        `FINAL,${cfg.finalAction === "DIRECT" ? "DIRECT" : "PROXY"}`,
+                      ];
+                      return {
+                        ok: true,
+                        clash_yaml: `mixed-port: 7890\nmode: rule\ndns:\n  enable: true\n  enhanced-mode: ${cfg.dnsMode}\nrules:\n${clashRules.join("\n")}\n`,
+                        singbox_json: JSON.stringify({ route: { rules: sbRules, final: cfg.finalAction === "DIRECT" ? "direct" : "Personal VPN", auto_detect_interface: true } }, null, 2),
+                        shadowrocket_conf: `[General]\nbypass-system = true\ndns-server = 223.5.5.5, 1.1.1.1\n\n[Rule]\n${srRules.join("\n")}\n`,
+                      };
+                    }
+                    try {
+                      return await apiJson<RoutingPreviewResult>("/api/v1/routing/preview", {
+                        method: "POST",
+                        body: {
+                          routing: cfg,
+                          group: importScope,
+                          strategy: settings.clashMode,
+                        },
+                      });
+                    } catch (err) {
+                      showToast((err as Error)?.message || "预览分流配置失败", "danger");
+                      return null;
+                    }
                   }}
+                  onToast={showToast}
                 />
               ) : view === "changes" ? (
                 <ChangesView
-                  tab={changesTab}
                   plans={plans}
                   selectedPlanId={selectedPlanId}
                   applyingPlanId={applyingPlanId}
-                  migration={migration}
                   gateBlocked={gateBlocked}
-                  hasNodes={nodes.length > 0}
                   lang={lang}
-                  onSwitchTab={setChangesTab}
                   onSelectPlan={setSelectedPlanId}
                   onCopyDigest={(digest) => {
                     navigator.clipboard?.writeText(digest).catch(() => {});
                     showToast("已复制计划 SHA-256 摘要", "ok");
                   }}
-                  onCancelPlan={(planId) => {
-                    const p = plans.find((x) => x.id === planId);
-                    if (!p || p.status !== "pending") return;
-                    setPlans((prev) => prev.map((x) => (x.id === planId ? { ...x, status: "cancelled" } : x)));
-                    appendLog("WARN", "reconcile", `已取消待审批计划 ${p.id} (${p.nodeName})`);
-                    showToast(`已取消计划 ${p.id}`, "warn");
-                  }}
+                  onCancelPlan={(planId) => void handleCancelPlan(planId)}
                   onApproveExecute={(planId) => void handleApproveExecute(planId)}
-                  onAdvanceMigration={() => {
-                    setMigration((prev) => {
-                      if (!prev || prev.rolledBack || prev.step >= 4) return prev;
-                      const nextStep = prev.step + 1;
-                      if (nextStep === 4) {
-                        appendLog("OK", "migration", `迁移完成人工实连签收，${prev.sourceName} 已进入旧节点留存期 (ADR-007)`);
-                        showToast("实连签收通过，进入旧节点留存期", "ok");
-                        return { ...prev, step: 4, retentionStartedAt: nowTimeStr() };
-                      }
-                      appendLog("INFO", "migration", `迁移门禁推进至步骤 ${nextStep}/4: ${prev.steps[nextStep - 1]}`);
-                      showToast(`已确认推进至：${prev.steps[nextStep - 1]}`, "accent");
-                      return { ...prev, step: nextStep };
-                    });
-                  }}
-                  onRollbackMigration={() => {
-                    setMigration((prev) => {
-                      if (!prev) return prev;
-                      appendLog("WARN", "migration", `操作员触发人工回滚，流量路径保持指向旧节点 ${prev.sourceName}`);
-                      showToast("已触发回滚，保持旧节点路径", "warn");
-                      return { ...prev, rolledBack: true, step: 1 };
-                    });
-                  }}
-                  onCreateDestroyPlan={() => {
-                    if (!migration || migration.step < 4) return;
-                    const newId = `plan-destroy-${Date.now().toString().slice(-4)}`;
-                    setPlans((prev) => [
-                      {
-                        id: newId,
-                        nodeId: migration.sourceNodeId,
-                        nodeName: migration.sourceName,
-                        action: "destroy",
-                        risk: "R2",
-                        status: "pending",
-                        createdAt: nowTimeStr().slice(0, 5),
-                        summary: `留存期结束：独立销毁旧节点 ${migration.sourceName}`,
-                        digest: "e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5",
-                        diffs: [
-                          {
-                            field: "resource.identity",
-                            before: `${migration.sourceName} (${migration.sourceNodeId})`,
-                            after: "(destroy after 2nd confirm)",
-                          },
-                          { field: "wg0.service", before: "standby (retention)", after: "stopped & purged" },
-                          { field: "dns.route", before: migration.targetName, after: `${migration.targetName} (unchanged)` },
-                        ],
-                      },
-                      ...prev,
-                    ]);
-                    setMigration((prev) => (prev ? { ...prev, destroyPlanId: newId } : prev));
-                    setSelectedPlanId(newId);
-                    setChangesTab("plans");
-                    showToast(`已生成独立销毁计划 ${newId}`, "accent");
-                  }}
-                  onAddNode={() => {
-                    setEditingNodeId(null);
-                    setNodeModalOpen(true);
-                  }}
                 />
               ) : (
                 <BackupsView
                   backups={backups}
                   generation={generation}
+                  authority={authority}
                   isMac={isMac}
+                  gateBlocked={gateBlocked}
+                  busy={backupBusy}
                   lang={lang}
-                  onCreateBackup={() => {
+                  onCreateBackup={async (passphrase) => {
+                    if (apiMode) {
+                      setBackupBusy(true);
+                      try {
+                        const res = await apiJson<{ backup?: { filename?: string }; workspace?: WorkspaceSnapshot }>(
+                          "/api/v1/backups/create",
+                          { method: "POST", body: { passphrase: passphrase || "" } }
+                        );
+                        if (res.workspace) applyWorkspaceSnapshot(res.workspace);
+                        showToast(`已生成加密归档 ${res.backup?.filename || ""}`, "ok");
+                      } catch (err) {
+                        showToast((err as Error)?.message || "创建加密备份失败", "danger");
+                      } finally {
+                        setBackupBusy(false);
+                      }
+                      return;
+                    }
                     const nextGen = generation + 1;
                     setGeneration(nextGen);
                     const bk: BackupItem = {
                       id: `bk-${String(nextGen).padStart(3, "0")}`,
-                      filename: `pvm-ws-gen${nextGen}-20261124.tar.age`,
+                      filename: `pvm-ws-gen${nextGen}.tar.age`,
                       createdAt: nowTimeStr().slice(0, 5),
                       size: "49.1 KB",
                       generation: nextGen,
+                      encryptionMode: passphrase ? "passphrase" : "x25519",
                       sigStatus: "verified",
                       digest: "b2c3d4e5f6a708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091",
                       verifiedAt: "刚刚",
                     };
                     setBackups((prev) => [bk, ...prev]);
-                    appendLog("OK", "backup", `已生成 age 加密归档并完成独立 Ed25519 签名：${bk.filename}`);
                     showToast(`已生成加密归档 ${bk.filename}`, "ok");
                   }}
-                  onVerifyBackup={(id) => {
-                    const bk = backups.find((b) => b.id === id);
-                    if (!bk) return;
-                    setBackups((prev) =>
-                      prev.map((b) => (b.id === id ? { ...b, sigStatus: "verified", verifiedAt: "刚刚" } : b))
-                    );
-                    appendLog("OK", "backup", `隔离校验通过：${bk.filename} SHA-256 与 Ed25519 签名一致`);
+                  onExportRecoveryKit={async () => {
+                    if (!apiMode) {
+                      showToast("演示模式下不可导出真实恢复密钥包", "warn");
+                      return;
+                    }
+                    setBackupBusy(true);
+                    try {
+                      const res = await apiJson<{ kit?: Record<string, unknown>; workspace?: WorkspaceSnapshot }>(
+                        "/api/v1/backups/export-recovery-kit",
+                        { method: "POST", body: {} }
+                      );
+                      if (res.workspace) applyWorkspaceSnapshot(res.workspace);
+                      const blob = new Blob([`${JSON.stringify(res.kit, null, 2)}\n`], {
+                        type: "application/json;charset=utf-8",
+                      });
+                      const objUrl = URL.createObjectURL(blob);
+                      const a = document.createElement("a");
+                      a.href = objUrl;
+                      a.download = `kestrel-recovery-kit-g${generation}.json`;
+                      a.click();
+                      window.setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
+                      showToast("已导出离线恢复密钥包，请与归档文件分开妥善保管", "warn");
+                    } catch (err) {
+                      showToast((err as Error)?.message || "导出恢复密钥包失败", "danger");
+                    } finally {
+                      setBackupBusy(false);
+                    }
+                  }}
+                  onVerifyBackup={async (id) => {
+                    if (apiMode) {
+                      setBackupBusy(true);
+                      try {
+                        const res = await apiJson<{ workspace?: WorkspaceSnapshot }>(
+                          `/api/v1/backups/${encodeURIComponent(id)}/verify`,
+                          { method: "POST", body: {} }
+                        );
+                        if (res.workspace) applyWorkspaceSnapshot(res.workspace);
+                        showToast("归档 Ed25519 签名与全部密文 SHA-256 验证通过", "ok");
+                      } catch (err) {
+                        showToast((err as Error)?.message || "归档校验失败", "danger");
+                      } finally {
+                        setBackupBusy(false);
+                      }
+                      return;
+                    }
                     showToast("归档签名与完整性验证通过", "ok");
                   }}
-                  onDryRunRestore={(id) => {
-                    const bk = backups.find((b) => b.id === id);
-                    if (!bk) return;
-                    appendLog("INFO", "recovery", `已在沙箱目录演练恢复 ${bk.filename} (G${bk.generation})`);
-                    showToast("沙箱恢复演练通过（未修改当前库）", "accent");
+                  onDryRunRestore={async (params) => {
+                    if (apiMode) {
+                      try {
+                        const res = await apiJson<{ preview: RestorePreview }>("/api/v1/backups/restore", {
+                          method: "POST",
+                          body: { ...params, dry_run: true },
+                        });
+                        showToast("沙箱恢复演练通过（未修改当前工作区）", "accent");
+                        return res.preview;
+                      } catch (err) {
+                        showToast((err as Error)?.message || "沙箱恢复演练失败", "danger");
+                        return null;
+                      }
+                    }
+                    showToast("沙箱恢复演练通过（演示模式）", "accent");
+                    return {
+                      ok: true,
+                      backup_id: params.id_or_path,
+                      workspace_id: "demo",
+                      generation,
+                      current_generation: generation,
+                      encryption_mode: "x25519",
+                      nodes_count: nodes.length,
+                      devices_count: devices.length,
+                      secrets_count: nodes.length * 2,
+                      sqlite_integrity: "ok",
+                      has_pending_attempts: false,
+                      warnings: [],
+                    };
+                  }}
+                  onApplyRestore={async (params) => {
+                    if (!apiMode) {
+                      showToast("演示模式下跳过正式恢复", "warn");
+                      return true;
+                    }
+                    setBackupBusy(true);
+                    try {
+                      const res = await apiJson<{ workspace?: WorkspaceSnapshot }>("/api/v1/backups/restore", {
+                        method: "POST",
+                        body: { ...params, dry_run: false },
+                      });
+                      if (res.workspace) applyWorkspaceSnapshot(res.workspace);
+                      showToast("跨设备恢复已完成并重新封印密钥，请对各节点执行只读观测", "ok");
+                      return true;
+                    } catch (err) {
+                      showToast((err as Error)?.message || "恢复归档失败", "danger");
+                      return false;
+                    } finally {
+                      setBackupBusy(false);
+                    }
                   }}
                 />
               )}
@@ -1603,7 +1964,8 @@ export function App() {
                 setLogOpen(true);
               }}
               onDelete={(id) => void handleDeleteNode(id)}
-              onCreatePlan={(id) => void handleCreatePlanForNode(id)}
+              onCreatePlan={(id) => void handleCreatePlanForNode(id, "install")}
+              onUninstallPlan={(id) => void handleCreatePlanForNode(id, "uninstall")}
             />
           </div>
 
@@ -1643,28 +2005,15 @@ export function App() {
 
         <DeviceModal
           open={deviceModalOpen}
+          editingDevice={editingDevice}
           nodes={nodes}
-          devices={devices}
           selectedNodeId={selectedNodeId}
           lang={lang}
-          onClose={() => setDeviceModalOpen(false)}
-          onSave={(d) => {
-            const dev: DeviceItem = {
-              id: `d-${Date.now().toString().slice(-5)}`,
-              name: d.name,
-              platform: d.platform,
-              nodeId: d.nodeId,
-              tunnelIp: d.tunnelIp,
-              status: "offline",
-              lastHandshake: "尚未连接",
-              pubKey: `DevSynthPubKey${Date.now().toString().slice(-6)}0000000000000000000000=`,
-            };
-            setDevices((prev) => [...prev, dev]);
+          onClose={() => {
             setDeviceModalOpen(false);
-            setView("devices");
-            appendLog("OK", "devices", `已新增设备 ${d.name} · 分配隧道 IP ${d.tunnelIp}`);
-            showToast(`已创建设备 ${d.name} (${d.tunnelIp})`, "ok");
+            setEditingDeviceId(null);
           }}
+          onSave={(d) => void handleSaveDevice(d)}
         />
 
         <QrModal

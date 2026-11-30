@@ -1,219 +1,41 @@
-import { ArrowRight, Copy, Loader2, X } from "lucide-react";
+import { Copy, Loader2, X } from "lucide-react";
 import { EmptyCard } from "../components/EmptyCard";
 import { StatusBadge } from "../components/StatusBadge";
 import { Locale, translate } from "../i18n";
-import { ChangesTab, MigrationState, PlanItem } from "../types/api";
+import { PlanItem } from "../types/api";
 
 interface ChangesViewProps {
-  tab: ChangesTab;
   plans: PlanItem[];
   selectedPlanId: string | null;
   applyingPlanId: string | null;
-  migration: MigrationState | null;
   gateBlocked: boolean;
-  hasNodes: boolean;
   lang: Locale;
-  onSwitchTab: (tab: ChangesTab) => void;
   onSelectPlan: (planId: string) => void;
   onCopyDigest: (digest: string) => void;
   onCancelPlan: (planId: string) => void;
   onApproveExecute: (planId: string) => void;
-  onAdvanceMigration: () => void;
-  onRollbackMigration: () => void;
-  onCreateDestroyPlan: () => void;
-  onAddNode: () => void;
 }
 
 export function ChangesView({
-  tab,
   plans,
   selectedPlanId,
   applyingPlanId,
-  migration,
   gateBlocked,
-  hasNodes,
   lang,
-  onSwitchTab,
   onSelectPlan,
   onCopyDigest,
   onCancelPlan,
   onApproveExecute,
-  onAdvanceMigration,
-  onRollbackMigration,
-  onCreateDestroyPlan,
-  onAddNode,
 }: ChangesViewProps) {
-  const seg = (
-    <div className="flex items-center justify-between gap-4">
-      <div
-        className="inline-flex items-center rounded-lg border p-0.5 gap-0.5"
-        style={{ background: "var(--card)", borderColor: "var(--border)" }}
-      >
-        {(["plans", "migration"] as const).map((k) => {
-          const active = tab === k;
-          return (
-            <button
-              key={k}
-              type="button"
-              onClick={() => onSwitchTab(k)}
-              className="px-3.5 py-1.5 rounded-md text-[12px] font-medium btn-spring"
-              style={{
-                background: active ? "var(--foreground)" : "transparent",
-                color: active ? "var(--background)" : "var(--muted-foreground)",
-              }}
-            >
-              {translate(lang, k === "plans" ? "changes.tab.plans" : "changes.tab.migration")}
-            </button>
-          );
-        })}
-      </div>
-    </div>
-  );
-
-  if (tab === "migration") {
-    if (!migration) {
-      return (
-        <>
-          {seg}
-          <EmptyCard
-            title={translate(lang, "changes.noMigration")}
-            actionLabel={hasNodes ? undefined : translate(lang, "toolbar.addNode")}
-            onAction={hasNodes ? undefined : onAddNode}
-          />
-        </>
-      );
-    }
-    const m = migration;
-    return (
-      <>
-        {seg}
-        <div className="panel-surface rounded-2xl p-6 space-y-6">
-          <div
-            className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b"
-            style={{ borderColor: "var(--border)" }}
-          >
-            <div className="flex items-center gap-3">
-              <span
-                className="px-2.5 py-1 rounded-lg border text-[12px] font-semibold mono"
-                style={{ background: "var(--hover)", borderColor: "var(--border)" }}
-              >
-                {m.sourceName}
-              </span>
-              <ArrowRight className="w-3.5 h-3.5" />
-              <span
-                className="px-2.5 py-1 rounded-lg border text-[12px] font-semibold mono"
-                style={{
-                  background: "var(--accent-soft)",
-                  borderColor: "rgba(0,113,227,0.2)",
-                  color: "var(--accent)",
-                }}
-              >
-                {m.targetName}
-              </span>
-            </div>
-            <span
-              className="text-[12px] font-medium px-2.5 py-1 rounded-full"
-              style={{
-                background: m.rolledBack
-                  ? "var(--warn-bg)"
-                  : m.step >= 4
-                    ? "var(--ok-bg)"
-                    : "var(--accent-soft)",
-                color: m.rolledBack
-                  ? "var(--warn)"
-                  : m.step >= 4
-                    ? "var(--ok)"
-                    : "var(--accent)",
-              }}
-            >
-              {m.rolledBack
-                ? translate(lang, "changes.migRolledBack")
-                : m.step >= 4
-                  ? translate(lang, "changes.migRetention")
-                  : translate(lang, "changes.migStepWait", { step: m.step })}
-            </span>
-          </div>
-
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-            {m.steps.map((label, idx) => {
-              const stepNum = idx + 1;
-              const done =
-                !m.rolledBack &&
-                (stepNum < m.step || (m.step === 4 && stepNum === 4 && Boolean(m.retentionStartedAt)));
-              const active = !m.rolledBack && stepNum === m.step && !done;
-              return (
-                <div
-                  key={label}
-                  className="p-3.5 rounded-xl border space-y-2"
-                  style={{
-                    background: active ? "var(--accent-soft)" : "var(--card)",
-                    borderColor: active ? "rgba(0,113,227,0.28)" : "var(--border)",
-                  }}
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11px] mono font-semibold" style={{ color: "var(--muted-foreground)" }}>
-                      STEP 0{stepNum}
-                    </span>
-                    <StatusBadge status={done ? "ok" : active ? "pending" : "partial"} lang={lang} />
-                  </div>
-                  <div className="text-[13px] font-semibold">{label}</div>
-                </div>
-              );
-            })}
-          </div>
-
-          <div className="pt-2 flex items-center justify-between gap-3">
-            <button
-              type="button"
-              onClick={onRollbackMigration}
-              className="btn-spring px-3.5 py-1.5 rounded-lg border text-[12px] font-medium"
-              style={{ background: "var(--card)", borderColor: "var(--border)", color: "var(--warn)" }}
-            >
-              {translate(lang, "changes.migRollbackBtn")}
-            </button>
-            <div className="flex items-center gap-2">
-              {m.step < 4 && !m.rolledBack ? (
-                <button
-                  type="button"
-                  onClick={onAdvanceMigration}
-                  className="btn-spring px-4 py-1.5 rounded-full text-[12px] font-semibold text-white"
-                  style={{ background: "var(--accent)" }}
-                >
-                  {translate(lang, "changes.migNextBtn")}
-                </button>
-              ) : m.step >= 4 && !m.rolledBack ? (
-                <button
-                  type="button"
-                  onClick={onCreateDestroyPlan}
-                  className="btn-spring px-4 py-1.5 rounded-full text-[12px] font-semibold text-white"
-                  style={{ background: "var(--danger)" }}
-                >
-                  {translate(lang, "changes.migDestroyBtn")}
-                </button>
-              ) : null}
-            </div>
-          </div>
-        </div>
-      </>
-    );
-  }
-
   if (!plans.length) {
-    return (
-      <>
-        {seg}
-        <EmptyCard title={translate(lang, "changes.noPlans")} />
-      </>
-    );
+    return <EmptyCard title={translate(lang, "changes.noPlans")} />;
   }
 
   const selectedPlan = plans.find((p) => p.id === selectedPlanId) || plans[0];
   const isApplying = applyingPlanId === selectedPlan.id;
 
   return (
-    <>
-      {seg}
-      <div className="grid grid-cols-12 gap-5 items-start">
+    <div className="grid grid-cols-12 gap-5 items-start">
         <div
           className="col-span-12 lg:col-span-5 panel-surface rounded-2xl overflow-hidden divide-y"
           style={{ borderColor: "var(--border)" }}
@@ -346,6 +168,5 @@ export function ChangesView({
           ) : null}
         </div>
       </div>
-    </>
   );
 }

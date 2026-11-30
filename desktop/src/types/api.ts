@@ -1,4 +1,4 @@
-export type ViewKey = "workspace" | "nodes" | "devices" | "changes" | "backups";
+export type ViewKey = "workspace" | "nodes" | "devices" | "routing" | "changes" | "backups";
 export type ChangesTab = "plans" | "migration";
 export type SettingsTab = "general" | "network" | "updates";
 export type ThemePreference = "system" | "light" | "dark";
@@ -53,10 +53,15 @@ export interface DeviceItem {
   name: string;
   platform: "desktop" | "laptop" | "mobile" | string;
   nodeId: string;
+  nodeIds?: string[];
   tunnelIp: string;
+  wgIps?: Record<string, string>;
   status: "online" | "offline" | "revoked" | string;
   lastHandshake: string;
   pubKey: string;
+  wgCustody?: string;
+  keyVersion?: number;
+  pendingNodes?: string[];
 }
 
 export interface PlanDiff {
@@ -94,12 +99,39 @@ export interface MigrationState {
 export interface BackupItem {
   id: string;
   filename: string;
+  path?: string;
   createdAt: string;
   size: string;
   generation: number;
+  encryptionMode?: "x25519" | "passphrase" | string;
   sigStatus: "verified" | "pending" | "revoked" | string;
   digest: string;
+  signingPubKey?: string;
   verifiedAt: string;
+}
+
+export interface AuthorityPublic {
+  initialized: boolean;
+  workspace_id?: string;
+  device_id?: string;
+  generation?: number;
+  age_recipient?: string;
+  signing_public_key_hex?: string;
+}
+
+export interface RestorePreview {
+  ok: boolean;
+  backup_id: string;
+  workspace_id: string;
+  generation: number;
+  current_generation: number;
+  encryption_mode: string;
+  nodes_count: number;
+  devices_count: number;
+  secrets_count: number;
+  sqlite_integrity: string;
+  has_pending_attempts: boolean;
+  warnings: string[];
 }
 
 export interface LogEntry {
@@ -141,6 +173,42 @@ export interface SubscriptionStatus {
   client_links?: Record<string, string>;
 }
 
+export interface ServiceGroupRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  target: string;
+  domains: string[];
+  keywords: string[];
+  ipCidrs: string[];
+}
+
+export interface CustomRuleEntry {
+  id: string;
+  ruleType: "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "IP-CIDR" | "IP-CIDR6" | "GEOIP" | string;
+  value: string;
+  target: string;
+  enabled: boolean;
+  note: string;
+}
+
+export interface RoutingConfig {
+  preset: "bypass-cn-lan" | "global" | "ai-streaming" | "custom" | string;
+  finalAction: "Personal VPN" | "DIRECT" | string;
+  bypassLan: boolean;
+  bypassCn: boolean;
+  dnsMode: "fake-ip" | "redir-host" | string;
+  serviceGroups: ServiceGroupRule[];
+  customRules: CustomRuleEntry[];
+}
+
+export interface RoutingPreviewResult {
+  ok: boolean;
+  clash_yaml: string;
+  singbox_json: string;
+  shadowrocket_conf: string;
+}
+
 export interface WorkspaceSnapshot {
   demo_mode?: boolean;
   workspace_path?: string;
@@ -155,6 +223,8 @@ export interface WorkspaceSnapshot {
   plans?: PlanItem[];
   migration?: MigrationState | null;
   backups?: BackupItem[];
+  authority?: AuthorityPublic;
+  routing?: RoutingConfig;
   logs?: LogEntry[];
   settings?: Partial<AppSettings>;
   warnings?: string[];

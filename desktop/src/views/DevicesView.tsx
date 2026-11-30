@@ -1,4 +1,14 @@
-import { Laptop, Monitor, Plus, QrCode, RotateCw, Smartphone, Trash2 } from "lucide-react";
+import {
+  AlertCircle,
+  Edit3,
+  Laptop,
+  Monitor,
+  Plus,
+  QrCode,
+  RotateCw,
+  Smartphone,
+  Trash2,
+} from "lucide-react";
 import { EmptyCard } from "../components/EmptyCard";
 import { StatusBadge } from "../components/StatusBadge";
 import { Locale, translate } from "../i18n";
@@ -9,10 +19,12 @@ interface DevicesViewProps {
   nodes: NodeItem[];
   lang: Locale;
   onAddDevice: () => void;
+  onEditDevice: (deviceId: string) => void;
   onAddNode: () => void;
   onOpenQr: (deviceId: string) => void;
   onRotateKey: (deviceId: string) => void;
   onRevokeDevice: (deviceId: string) => void;
+  onJumpToNode: (nodeId: string) => void;
 }
 
 export function DevicesView({
@@ -20,10 +32,12 @@ export function DevicesView({
   nodes,
   lang,
   onAddDevice,
+  onEditDevice,
   onAddNode,
   onOpenQr,
   onRotateKey,
   onRevokeDevice,
+  onJumpToNode,
 }: DevicesViewProps) {
   if (!devices.length) {
     return (
@@ -75,7 +89,12 @@ export function DevicesView({
           </thead>
           <tbody className="divide-y text-[12.5px]" style={{ borderColor: "var(--border)" }}>
             {devices.map((d) => {
-              const node = nodes.find((n) => n.id === d.nodeId);
+              const boundIds =
+                Array.isArray(d.nodeIds) && d.nodeIds.length ? d.nodeIds : d.nodeId ? [d.nodeId] : [];
+              const boundNodes = boundIds
+                .map((nid) => nodes.find((n) => n.id === nid))
+                .filter((n): n is NodeItem => Boolean(n));
+              const pendingNodes = d.pendingNodes || [];
               const revoked = d.status === "revoked";
               const statusText =
                 d.status === "online"
@@ -94,25 +113,70 @@ export function DevicesView({
                         {deviceIcon(d.platform)}
                       </span>
                       <div>
-                        <div className="font-medium">{d.name}</div>
+                        <div className="font-medium flex items-center gap-1.5">
+                          <span>{d.name}</span>
+                          {d.keyVersion ? (
+                            <span
+                              className="text-[10.5px] mono px-1.5 py-0.5 rounded-full"
+                              style={{ background: "var(--badge-bg)", color: "var(--muted-foreground)" }}
+                            >
+                              v{d.keyVersion}
+                            </span>
+                          ) : null}
+                        </div>
                         <div className="text-[11px] mono" style={{ color: "var(--tertiary-foreground)" }}>
-                          {d.pubKey.slice(0, 18)}...
+                          {d.pubKey ? `${d.pubKey.slice(0, 18)}...` : d.id}
                         </div>
                       </div>
                     </div>
                   </td>
                   <td className="py-3 px-3 whitespace-nowrap">
-                    <div className="inline-flex items-center gap-1.5">
-                      <StatusBadge status={d.status} lang={lang} />
-                      <span className="text-[12px]" style={{ color: "var(--body-foreground)" }}>
-                        {statusText}
-                      </span>
+                    <div className="flex flex-col gap-1">
+                      <div className="inline-flex items-center gap-1.5">
+                        <StatusBadge status={d.status} lang={lang} />
+                        <span className="text-[12px]" style={{ color: "var(--body-foreground)" }}>
+                          {statusText}
+                        </span>
+                      </div>
+                      {!revoked && pendingNodes.length > 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => onJumpToNode(pendingNodes[0])}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium hover:underline text-left"
+                          style={{ color: "var(--warn)" }}
+                          title={translate(lang, "devices.pendingConvergeTitle")}
+                        >
+                          <AlertCircle className="w-3 h-3 shrink-0" />
+                          <span>{translate(lang, "devices.pendingConverge", { count: pendingNodes.length })}</span>
+                        </button>
+                      ) : null}
                     </div>
                   </td>
-                  <td className="py-3 px-3 font-medium whitespace-nowrap">
-                    {node ? node.name : translate(lang, "devices.unbound")}
+                  <td className="py-3 px-3">
+                    {boundNodes.length ? (
+                      <div className="flex flex-wrap items-center gap-1">
+                        {boundNodes.slice(0, 3).map((n) => (
+                          <button
+                            key={n.id}
+                            type="button"
+                            onClick={() => onJumpToNode(n.id)}
+                            className="text-[11px] px-2 py-0.5 rounded-full font-medium hover:opacity-80"
+                            style={{ background: "var(--badge-bg)", color: "var(--body-foreground)" }}
+                          >
+                            {n.name}
+                          </button>
+                        ))}
+                        {boundNodes.length > 3 ? (
+                          <span className="text-[11px]" style={{ color: "var(--muted-foreground)" }}>
+                            +{boundNodes.length - 3}
+                          </span>
+                        ) : null}
+                      </div>
+                    ) : (
+                      <span style={{ color: "var(--muted-foreground)" }}>{translate(lang, "devices.unbound")}</span>
+                    )}
                   </td>
-                  <td className="py-3 px-3 mono text-[12px] whitespace-nowrap">{d.tunnelIp}</td>
+                  <td className="py-3 px-3 mono text-[12px] whitespace-nowrap">{d.tunnelIp || "--"}</td>
                   <td className="py-3 px-3 tabular-nums text-[12px] whitespace-nowrap" style={{ color: "var(--muted-foreground)" }}>
                     {d.lastHandshake}
                   </td>
@@ -128,6 +192,16 @@ export function DevicesView({
                         style={{ color: "var(--accent)" }}
                       >
                         <QrCode className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={revoked}
+                        onClick={() => onEditDevice(d.id)}
+                        title={translate(lang, "devices.action.edit")}
+                        aria-label={translate(lang, "devices.action.edit")}
+                        className="icon-btn-sm btn-spring"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
                       </button>
                       <button
                         type="button"

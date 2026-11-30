@@ -77,6 +77,21 @@ impl NodeJournal {
         Ok(())
     }
 
+    pub fn cancel(&self, digest: &str, node_id: &str) -> Result<(), String> {
+        let mut conn = self.connect()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("begin cancel tx failed: {e}"))?;
+        Self::assert_available_tx(&tx, digest, node_id)?;
+        tx.execute(
+            "INSERT INTO attempts (digest, target, status) VALUES (?1, ?2, 'cancelled')",
+            params![digest, node_id],
+        )
+        .map_err(|e| format!("insert cancelled attempt failed: {e}"))?;
+        tx.commit().map_err(|e| format!("commit cancel tx failed: {e}"))?;
+        Ok(())
+    }
+
     pub fn finish(&self, digest: &str, status: &str) -> Result<(), String> {
         let conn = self.connect()?;
         let changed = conn

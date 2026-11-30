@@ -1,14 +1,16 @@
+pub mod backup;
 pub mod clash;
+pub mod devices;
 pub mod journal;
 pub mod probe;
 pub mod remote_scripts;
+pub mod routing;
 pub mod secrets;
 pub mod ssh;
 pub mod sub_server;
 pub mod updater;
 pub mod workspace;
 
-use clash::render_clash_profile;
 use journal::NodeJournal;
 use probe::{probe_node_async, save_probe_result};
 use secrets::{LocalSecretStore, SecretRef};
@@ -136,18 +138,21 @@ fn parse_query_params(query: &str) -> std::collections::HashMap<String, String> 
 }
 
 fn build_client_links(sub_url: &str) -> Value {
-    let encoded: String = sub_url
-        .bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                (b as char).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect();
-    let clash_uri = format!("clash://install-config?url={encoded}&name=Personal%20VPN%20Manager");
-    let singbox_uri = format!("sing-box://import-remote-profile?url={encoded}#Personal%20VPN%20Manager");
+    let encode = |raw: &str| -> String {
+        raw.bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect()
+    };
+    let encoded_clash = encode(sub_url);
+    let encoded_sb = encode(&format!("{sub_url}&format=singbox"));
+    let clash_uri = format!("clash://install-config?url={encoded_clash}&name=Personal%20VPN%20Manager");
+    let singbox_uri = format!("sing-box://import-remote-profile?url={encoded_sb}#Personal%20VPN%20Manager");
     json!({
         "clash-verge": clash_uri,
         "flclash": clash_uri,
@@ -205,8 +210,8 @@ async fn handle_observe_node(state: &AppState, node_id: String) -> Result<Value,
     let store = LocalSecretStore::open_default()?;
     let ssh_auth = ssh::resolve_node_ssh_auth(&state.workspace, &store, &spec)?;
 
-    let guest = match ssh::observe_remote(&spec, &ssh_auth).await {
-        Ok(g) => g,
+    let (guest, telemetry) = match ssh::observe_remote_with_telemetry(&spec, &ssh_auth).await {
+        Ok(res) => res,
         Err(e) => {
             state.append_log("ERROR", "ssh", format!("{node_id} 只读观测失败：{e}"));
             return Err(e);
@@ -216,6 +221,7 @@ async fn handle_observe_node(state: &AppState, node_id: String) -> Result<Value,
     let observation = json!({
         "observed_at": unix_now(),
         "guest": guest,
+        "telemetry": telemetry,
     });
     atomic_write_json(&node_dir.join("observation.json"), &observation)?;
 
@@ -260,12 +266,32 @@ async fn handle_create_plan(state: &AppState, node_id: String, action: String) -
     let impl_digest = ssh::implementation_digest_for(protocol);
     let plan = build_immutable_plan(&state.workspace, &node_id, &action, &impl_digest)?;
     let digest = plan.get("digest").and_then(|v| v.as_str()).unwrap_or("");
+    let short_id = format!("{action}-{}", &digest[..8.min(digest.len())]);
     state.append_log(
         "INFO",
         "reconcile",
-        format!("已为 {node_id} ({protocol}) 生成不可变计划 {action}-{}", &digest[..8.min(digest.len())]),
+        format!("已为 {node_id} ({protocol}) 生成不可变计划 {short_id}"),
     );
-    Ok(json!({ "ok": true, "plan": plan, "workspace": state.snapshot()? }))
+    Ok(json!({ "ok": true, "id": short_id, "plan": plan, "workspace": state.snapshot()? }))
+}
+
+async fn handle_cancel_plan(state: &AppState, plan_digest: String) -> Result<Value, String> {
+    let plan_path = find_plan_path(&state.workspace, &plan_digest)?;
+    let plan = read_json_optional(&plan_path).ok_or_else(|| "无法读取不可变计划文件。".to_string())?;
+    let node_id = plan
+        .get("spec")
+        .and_then(|s| s.get("node_id"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "计划缺少 node_id。".to_string())?
+        .to_string();
+    let journal = NodeJournal::new(state.workspace.join("nodes-attempts.sqlite3"));
+    journal.cancel(&plan_digest, &node_id)?;
+    state.append_log(
+        "WARN",
+        "reconcile",
+        format!("已取消节点 {node_id} 待审批计划 {}", &plan_digest[..12.min(plan_digest.len())]),
+    );
+    Ok(json!({ "ok": true, "cancelled": plan_digest, "workspace": state.snapshot()? }))
 }
 
 async fn handle_approve_execute(state: &AppState, plan_digest: String) -> Result<Value, String> {
@@ -318,6 +344,7 @@ async fn handle_approve_execute(state: &AppState, plan_digest: String) -> Result
     let action = plan.get("action").and_then(|v| v.as_str()).unwrap_or("install");
     let mut priv_key = None;
     let mut client_sec = None;
+    let mut extra_creds = None;
     if action == "install" {
         if protocol == "wireguard" || protocol == "vless-reality" {
             let sref: SecretRef = serde_json::from_value(spec["secret_ref"].clone())
@@ -329,6 +356,10 @@ async fn handle_approve_execute(state: &AppState, plan_digest: String) -> Result
                 .map_err(|_| "节点缺少有效的客户端凭据引用。".to_string())?;
             client_sec = Some(store.get(&cref)?);
         }
+        let resolved = devices::resolve_node_remote_credentials(&state.workspace, &store, &node_id, &protocol)?;
+        if !resolved.devices_digest.is_empty() {
+            extra_creds = Some(resolved);
+        }
     }
 
     journal.begin(&plan_digest, &node_id)?;
@@ -337,6 +368,7 @@ async fn handle_approve_execute(state: &AppState, plan_digest: String) -> Result
             &plan,
             priv_key.as_deref().map(Vec::as_slice),
             client_sec.as_deref().map(Vec::as_slice),
+            extra_creds.as_ref(),
             &ssh_auth,
         )
         .await?;
@@ -473,8 +505,87 @@ async fn api_dispatch(
             let store = LocalSecretStore::open_default()?;
             let group = params.get("group").map(String::as_str);
             let strategy = params.get("strategy").map(String::as_str);
-            let yaml = render_clash_profile(&state.workspace, &store, group, strategy)?;
+            let device_id = params.get("device_id").map(String::as_str);
+            let yaml = clash::render_clash_profile_for_device(&state.workspace, &store, group, strategy, device_id)?;
             Ok(json!({ "ok": true, "yaml": yaml }))
+        }
+        ("GET", "/api/v1/export/singbox") => {
+            let store = LocalSecretStore::open_default()?;
+            let group = params.get("group").map(String::as_str);
+            let strategy = params.get("strategy").map(String::as_str);
+            let device_id = params.get("device_id").map(String::as_str);
+            let json_cfg = routing::render_singbox_json(&state.workspace, &store, group, strategy, device_id, None)?;
+            Ok(json!({ "ok": true, "json": json_cfg }))
+        }
+        ("GET", "/api/v1/export/shadowrocket-conf") => {
+            let conf = routing::render_shadowrocket_conf(&state.workspace, None)?;
+            Ok(json!({ "ok": true, "conf": conf }))
+        }
+        ("GET", "/api/v1/routing") => {
+            let cfg = routing::load_routing_config(&state.workspace);
+            Ok(json!({ "ok": true, "routing": cfg }))
+        }
+        ("POST", "/api/v1/routing") => {
+            let cfg: routing::RoutingConfig =
+                serde_json::from_value(body_val).map_err(|e| format!("分流规则格式有误: {e}"))?;
+            let saved = routing::save_routing_config(&state.workspace, &cfg)?;
+            state.append_log(
+                "OK",
+                "routing",
+                format!(
+                    "已保存分流规则（预设：{} · {} 条自定义规则）",
+                    saved.preset,
+                    saved.custom_rules.len()
+                ),
+            );
+            Ok(json!({ "ok": true, "routing": saved, "workspace": state.snapshot()? }))
+        }
+        ("POST", "/api/v1/routing/preview") => {
+            let cfg: routing::RoutingConfig = body_val
+                .get("routing")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| format!("分流规则格式有误: {e}"))?
+                .unwrap_or_else(|| routing::load_routing_config(&state.workspace));
+            let group = body_val.get("group").and_then(|v| v.as_str());
+            let strategy = body_val.get("strategy").and_then(|v| v.as_str());
+            let device_id = body_val.get("device_id").and_then(|v| v.as_str());
+            let store = LocalSecretStore::open_default()?;
+            let shadowrocket_conf = routing::render_shadowrocket_conf(&state.workspace, Some(&cfg))?;
+            let clash_yaml =
+                routing::render_clash_yaml(&state.workspace, &store, group, strategy, device_id, Some(&cfg))
+                    .unwrap_or_else(|e| format!("# {e}\n"));
+            let singbox_json =
+                routing::render_singbox_json(&state.workspace, &store, group, strategy, device_id, Some(&cfg))
+                    .unwrap_or_else(|e| json!({ "note": e }).to_string());
+            Ok(json!({
+                "ok": true,
+                "clash_yaml": clash_yaml,
+                "singbox_json": singbox_json,
+                "shadowrocket_conf": shadowrocket_conf,
+            }))
+        }
+        ("POST", "/api/v1/devices") => {
+            let payload: devices::CreateDevicePayload =
+                serde_json::from_value(body_val).map_err(|e| format!("设备参数格式有误: {e}"))?;
+            let store = LocalSecretStore::open_default()?;
+            let (dev, ephemeral_wg_priv) = devices::create_device(&state.workspace, &store, &payload)?;
+            state.append_log(
+                "OK",
+                "devices",
+                format!(
+                    "已新增设备「{}」并绑定 {} 个节点（请为受影响节点生成并执行部署计划）",
+                    dev.name,
+                    dev.node_ids.len()
+                ),
+            );
+            Ok(json!({
+                "ok": true,
+                "device": dev,
+                "ephemeral_wg_private_key": ephemeral_wg_priv.as_deref().map(String::as_str),
+                "workspace": state.snapshot()?,
+            }))
         }
         ("POST", "/api/v1/nodes") => handle_create_node(&state, body_val).await,
         ("POST", "/api/v1/nodes/probe") => handle_probe_nodes(&state, body_val).await,
@@ -614,14 +725,49 @@ async fn api_dispatch(
                 .and_then(|v| v.as_u64())
                 .unwrap_or_else(|| settings["subTtl"].as_u64().unwrap_or(180));
             let allow_lan = body_val.get("lan").and_then(|v| v.as_bool()).unwrap_or(false);
+            let device_id = body_val
+                .get("device_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "all")
+                .map(ToOwned::to_owned);
             let port = settings["subPort"].as_u64().unwrap_or(54312) as u16;
             let store = LocalSecretStore::open_default()?;
-            let yaml = render_clash_profile(&state.workspace, &store, Some(&group), Some(&strategy))?;
-            let (uri_b64, node_uris) =
-                clash::render_base64_subscription(&state.workspace, &store, Some(&group))?;
+            let yaml = clash::render_clash_profile_for_device(
+                &state.workspace,
+                &store,
+                Some(&group),
+                Some(&strategy),
+                device_id.as_deref(),
+            )?;
+            let singbox_json = routing::render_singbox_json(
+                &state.workspace,
+                &store,
+                Some(&group),
+                Some(&strategy),
+                device_id.as_deref(),
+                None,
+            )?;
+            let shadowrocket_conf = routing::render_shadowrocket_conf(&state.workspace, None)?;
+            let (uri_b64, node_uris) = clash::render_base64_subscription_for_device(
+                &state.workspace,
+                &store,
+                Some(&group),
+                device_id.as_deref(),
+            )?;
             let sub = state
                 .sub
-                .start(yaml, uri_b64, port, ttl, group, strategy, allow_lan)
+                .start(
+                    yaml,
+                    singbox_json,
+                    shadowrocket_conf,
+                    uri_b64,
+                    port,
+                    ttl,
+                    group,
+                    strategy,
+                    allow_lan,
+                )
                 .await?;
             let url = sub["url"].as_str().unwrap_or("");
             let lan_url = sub["lan_url"].as_str().unwrap_or("");
@@ -672,7 +818,211 @@ async fn api_dispatch(
             updater::open_client_protocol_uri(uri)?;
             Ok(json!({ "ok": true }))
         }
+        ("POST", "/api/v1/backups/create") => {
+            let passphrase = body_val
+                .get("passphrase")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let ws = state.workspace.clone();
+            let entry = tokio::task::spawn_blocking(move || {
+                let store = LocalSecretStore::open_default()?;
+                backup::create_backup(&ws, &store, passphrase.as_deref())
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            state.append_log(
+                "OK",
+                "backup",
+                format!(
+                    "已生成 age ({}) 加密归档并完成 Ed25519 独立签名：{} (G{})",
+                    entry.encryption_mode, entry.filename, entry.generation
+                ),
+            );
+            Ok(json!({ "ok": true, "backup": entry, "workspace": state.snapshot()? }))
+        }
+        ("POST", "/api/v1/backups/export-recovery-kit") => {
+            let ws = state.workspace.clone();
+            let kit = tokio::task::spawn_blocking(move || {
+                let store = LocalSecretStore::open_default()?;
+                backup::export_recovery_kit(&ws, &store)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            state.append_log("WARN", "backup", "已导出离线恢复密钥包（请与归档文件分开离线保存）");
+            Ok(json!({ "ok": true, "kit": kit, "workspace": state.snapshot()? }))
+        }
+        ("POST", "/api/v1/backups/restore") => {
+            let target = body_val
+                .get("id_or_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let secret = body_val
+                .get("secret")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned);
+            let trusted_pk = body_val
+                .get("trusted_pubkey")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned);
+            let allow_downgrade = body_val
+                .get("allow_downgrade")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let dry_run = body_val
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let ws = state.workspace.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                let store = LocalSecretStore::open_default()?;
+                if dry_run {
+                    backup::dry_run_restore(&ws, &store, &target, secret.as_deref(), trusted_pk.as_deref())
+                } else {
+                    backup::apply_restore(
+                        &ws,
+                        &store,
+                        &target,
+                        secret.as_deref(),
+                        trusted_pk.as_deref(),
+                        allow_downgrade,
+                    )
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            if dry_run {
+                state.append_log("INFO", "recovery", "沙箱恢复演练通过（隔离校验，未修改当前工作区）");
+                Ok(json!({ "ok": true, "preview": res }))
+            } else {
+                state.append_log(
+                    "OK",
+                    "recovery",
+                    format!(
+                        "跨设备恢复完成：已重封 {} 项密钥并激活代际 G{}（旧待审批计划已作废，请重新只读观测）",
+                        res["secrets_restored"].as_u64().unwrap_or(0),
+                        res["new_generation"].as_u64().unwrap_or(1)
+                    ),
+                );
+                Ok(json!({ "ok": true, "restored": res, "workspace": state.snapshot()? }))
+            }
+        }
         _ => {
+            if m == "POST" && route.starts_with("/api/v1/backups/") && route.ends_with("/verify") {
+                let raw_id = &route["/api/v1/backups/".len()..route.len() - "/verify".len()];
+                let id = url_decode(raw_id);
+                let trusted_pk = body_val
+                    .get("trusted_pubkey")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned);
+                let ws = state.workspace.clone();
+                let report = tokio::task::spawn_blocking(move || {
+                    backup::verify_backup_in_workspace(&ws, &id, trusted_pk.as_deref())
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+                state.append_log(
+                    "OK",
+                    "backup",
+                    format!(
+                        "隔离校验通过：归档 G{} Ed25519 签名与全部密文 SHA-256 一致",
+                        report["generation"].as_u64().unwrap_or(0)
+                    ),
+                );
+                return Ok(json!({ "ok": true, "report": report, "workspace": state.snapshot()? }));
+            }
+            if m == "POST" && route.starts_with("/api/v1/backups/") && route.ends_with("/dry-run") {
+                let raw_id = &route["/api/v1/backups/".len()..route.len() - "/dry-run".len()];
+                let id = url_decode(raw_id);
+                let secret = body_val
+                    .get("secret")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned);
+                let trusted_pk = body_val
+                    .get("trusted_pubkey")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned);
+                let ws = state.workspace.clone();
+                let preview = tokio::task::spawn_blocking(move || {
+                    let store = LocalSecretStore::open_default()?;
+                    backup::dry_run_restore(&ws, &store, &id, secret.as_deref(), trusted_pk.as_deref())
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+                state.append_log(
+                    "INFO",
+                    "recovery",
+                    format!(
+                        "沙箱恢复演练通过：G{}（{} 节点 · {} 设备 · {} 密钥，未修改当前工作区）",
+                        preview["generation"].as_u64().unwrap_or(0),
+                        preview["nodes_count"].as_u64().unwrap_or(0),
+                        preview["devices_count"].as_u64().unwrap_or(0),
+                        preview["secrets_count"].as_u64().unwrap_or(0)
+                    ),
+                );
+                return Ok(json!({ "ok": true, "preview": preview }));
+            }
+            if m == "PATCH" && route.starts_with("/api/v1/devices/") {
+                let raw_id = &route["/api/v1/devices/".len()..];
+                let dev_id = url_decode(raw_id);
+                let payload: devices::UpdateDevicePayload =
+                    serde_json::from_value(body_val).map_err(|e| format!("更新设备参数格式有误: {e}"))?;
+                let updated = devices::update_device(&state.workspace, &dev_id, &payload)?;
+                state.append_log("INFO", "devices", format!("已更新设备「{}」绑定关系与配置", updated.name));
+                return Ok(json!({ "ok": true, "device": updated, "workspace": state.snapshot()? }));
+            }
+            if m == "POST" && route.starts_with("/api/v1/devices/") && route.ends_with("/rotate") {
+                let raw_id = &route["/api/v1/devices/".len()..route.len() - "/rotate".len()];
+                let dev_id = url_decode(raw_id);
+                let new_wg_pk = body_val
+                    .get("wg_public_key")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned);
+                let store = LocalSecretStore::open_default()?;
+                let (rotated, ephemeral_priv) =
+                    devices::rotate_device_credentials(&state.workspace, &store, &dev_id, new_wg_pk.as_deref())?;
+                state.append_log(
+                    "OK",
+                    "keys",
+                    format!(
+                        "已轮换设备「{}」凭据至 v{}（请对受影响节点执行部署计划收敛）",
+                        rotated.name, rotated.key_version
+                    ),
+                );
+                return Ok(json!({
+                    "ok": true,
+                    "device": rotated,
+                    "ephemeral_wg_private_key": ephemeral_priv.as_deref().map(String::as_str),
+                    "workspace": state.snapshot()?,
+                }));
+            }
+            if m == "POST" && route.starts_with("/api/v1/devices/") && route.ends_with("/revoke") {
+                let raw_id = &route["/api/v1/devices/".len()..route.len() - "/revoke".len()];
+                let dev_id = url_decode(raw_id);
+                let store = LocalSecretStore::open_default()?;
+                let revoked = devices::revoke_device(&state.workspace, &store, &dev_id)?;
+                state.append_log(
+                    "WARN",
+                    "devices",
+                    format!(
+                        "已吊销设备「{}」本地凭据（请对绑定节点生成并执行收敛计划以从远端移除授权）",
+                        revoked.name
+                    ),
+                );
+                return Ok(json!({ "ok": true, "device": revoked, "workspace": state.snapshot()? }));
+            }
+            if m == "GET" && route.starts_with("/api/v1/devices/") && route.ends_with("/wg-conf") {
+                let raw_id = &route["/api/v1/devices/".len()..route.len() - "/wg-conf".len()];
+                let dev_id = url_decode(raw_id);
+                let node_id = params
+                    .get("node_id")
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let conf = devices::render_device_wg_conf(&state.workspace, &dev_id, node_id, None)?;
+                return Ok(json!({ "ok": true, "conf": conf }));
+            }
             if m == "POST" && route.starts_with("/api/v1/nodes/") && route.ends_with("/observe") {
                 let raw_id = &route["/api/v1/nodes/".len()..route.len() - "/observe".len()];
                 return handle_observe_node(&state, url_decode(raw_id)).await;
@@ -685,6 +1035,10 @@ async fn api_dispatch(
             if m == "POST" && route.starts_with("/api/v1/plans/") && route.ends_with("/approve-execute") {
                 let raw_digest = &route["/api/v1/plans/".len()..route.len() - "/approve-execute".len()];
                 return handle_approve_execute(&state, url_decode(raw_digest)).await;
+            }
+            if m == "POST" && route.starts_with("/api/v1/plans/") && route.ends_with("/cancel") {
+                let raw_digest = &route["/api/v1/plans/".len()..route.len() - "/cancel".len()];
+                return handle_cancel_plan(&state, url_decode(raw_digest)).await;
             }
             if m == "PATCH" && route.starts_with("/api/v1/nodes/") {
                 let raw_id = &route["/api/v1/nodes/".len()..];
@@ -743,7 +1097,36 @@ mod tests {
         assert_eq!(journal.has_pending().expect("cleared"), None);
         assert_eq!(journal.status(Some("us-lab-01")).expect("status")[&digest], "applied");
 
+        let digest2 = "b".repeat(64);
+        journal.cancel(&digest2, "us-lab-01").expect("cancel pending plan");
+        assert_eq!(journal.status(Some("us-lab-01")).expect("status")[&digest2], "cancelled");
+        assert!(journal.record_approval(&digest2, "us-lab-01", &auth).is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_compute_plan_diffs_install_and_uninstall() {
+        let spec = json!({
+            "node_id": "us-01",
+            "protocol": "vless-reality",
+            "listen_port": 443,
+            "sni": "www.apple.com",
+            "source_cidr": "0.0.0.0/0",
+            "revision": "us-01-v1"
+        });
+        let obs = json!({
+            "observed_at": 1_760_000_000u64,
+            "guest": { "node_id": "us-01", "port_listening": false, "owner": null }
+        });
+        let install_diffs = workspace::compute_plan_diffs(&spec, &obs, "install");
+        assert!(install_diffs.iter().any(|d| d["field"] == "transport.protocol" && d["after"] == "vless-reality"));
+        assert!(install_diffs.iter().any(|d| d["field"] == "service.listening" && d["before"] == "inactive"));
+
+        let uninstall_diffs = workspace::compute_plan_diffs(&spec, &obs, "uninstall");
+        assert!(uninstall_diffs.iter().any(|d| d["field"] == "remote.service" && d["after"] == "stopped & removed"));
+        assert!(uninstall_diffs.iter().any(|d| d["field"] == "remote.firewall" && d["after"] == "table purged"));
+        assert!(!workspace::format_unix_short(1_760_000_000).is_empty());
     }
 
     #[test]
@@ -833,7 +1216,7 @@ mod tests {
         .expect("build immutable plan");
         assert_eq!(plan["digest"].as_str().map(str::len), Some(64));
 
-        let yaml = render_clash_profile(&ws, &store, None, None).expect("render clash yaml");
+        let yaml = clash::render_clash_profile(&ws, &store, None, None).expect("render clash yaml");
         assert!(yaml.contains("type: vless"));
         assert!(yaml.contains("servername: www.apple.com"));
 
@@ -900,12 +1283,16 @@ mod tests {
 
         let sub = SubscriptionManager::new();
         let yaml = "proxies:\n  - name: test\n".to_string();
+        let sb_json = "{\"outbounds\":[]}".to_string();
+        let sr_conf = "[General]\nbypass-system = true\n[Rule]\nFINAL,PROXY\n".to_string();
         let uri_plain = "vless://11111111-1111-1111-1111-111111111111@198.51.100.1:443?security=reality#test";
         let uri_b64 = base64::engine::general_purpose::STANDARD.encode(uri_plain.as_bytes());
 
         let status = sub
             .start(
                 yaml.clone(),
+                sb_json.clone(),
+                sr_conf.clone(),
                 uri_b64.clone(),
                 0,
                 120,
@@ -967,7 +1354,25 @@ mod tests {
         .await;
         assert!(clash_resp.contains("Content-Type: text/yaml; charset=utf-8"));
         assert_eq!(clash_resp.split_once("\r\n\r\n").expect("split").1, yaml);
-        assert_eq!(sub.status()["remaining_hits"].as_u64(), Some(7));
+
+        // 5. sing-box explicit & UA negotiation returns JSON
+        let sb_resp = send_req(
+            port,
+            &format!("GET {path_and_query}&format=singbox HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(sb_resp.contains("Content-Type: application/json; charset=utf-8"));
+        assert_eq!(sb_resp.split_once("\r\n\r\n").expect("split").1, sb_json);
+
+        // 6. Shadowrocket .conf explicit negotiation returns .conf rules
+        let sr_conf_resp = send_req(
+            port,
+            &format!("GET {path_and_query}&format=shadowrocket-conf HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(sr_conf_resp.contains("Kestrel-Crossing.conf"));
+        assert_eq!(sr_conf_resp.split_once("\r\n\r\n").expect("split").1, sr_conf);
+        assert_eq!(sub.status()["remaining_hits"].as_u64(), Some(5));
 
         let _ = sub.stop();
     }
@@ -975,32 +1380,265 @@ mod tests {
     #[ignore]
     #[tokio::test]
     async fn live_verify_authorized_workspace_node() {
-        let ws = default_workspace_path();
-        assert!(ws.is_dir(), "workspace missing: {}", ws.display());
-        let state = AppState::new(ws.clone());
-        let _store = LocalSecretStore::open_default().expect("open DPAPI store");
+        let real_ws = default_workspace_path();
+        assert!(real_ws.is_dir(), "workspace missing: {}", real_ws.display());
+        let store = LocalSecretStore::open_default().expect("open DPAPI store");
 
-        let spec_path = ws.join("nodes").join("us-gcp-01").join("spec.json");
-        let spec = read_json_optional(&spec_path).expect("us-gcp-01 spec.json missing");
-        let endpoint = spec["endpoint"].as_str().expect("endpoint");
-        let ssh_port = spec["ssh_port"].as_u64().unwrap_or(22) as u16;
-        println!("NODE us-gcp-01 endpoint={endpoint} ssh_port={ssh_port} mode={}", spec["ssh_auth_mode"]);
+        let node_id = std::env::var("PVM_LIVE_NODE_ID").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
+            std::fs::read_dir(real_ws.join("nodes"))
+                .expect("nodes dir missing")
+                .flatten()
+                .filter(|e| e.path().join("spec.json").is_file())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .next()
+                .expect("no node spec.json found in workspace")
+        });
 
-        // 1. Verify host key scan + fingerprint match
-        let scanned = ssh::scan_host_key("203.0.113.55", 22)
+        let real_spec_path = real_ws.join("nodes").join(&node_id).join("spec.json");
+        let orig_spec = read_json_optional(&real_spec_path).expect("target node spec.json missing");
+        let endpoint = orig_spec["endpoint"].as_str().expect("endpoint").to_string();
+        let ssh_port = orig_spec["ssh_port"].as_u64().unwrap_or(22) as u16;
+        let protocol = orig_spec["protocol"].as_str().unwrap_or("vless-reality").to_string();
+        println!(
+            "[LIVE 0] Target node={node_id} protocol={protocol} ssh_port={ssh_port} auth_mode={}",
+            orig_spec["ssh_auth_mode"]
+        );
+
+        // Clone only spec.json & settings.json into an isolated temp workspace so real ~/.pvm-workspace stays clean.
+        let iso_ws = temp_dir("live-v020-iso");
+        let iso_spec_path = iso_ws.join("nodes").join(&node_id).join("spec.json");
+        std::fs::create_dir_all(iso_ws.join("nodes").join(&node_id)).unwrap();
+        atomic_write_json(&iso_spec_path, &orig_spec).unwrap();
+        if let Some(real_settings) = read_json_optional(&real_ws.join("settings.json")) {
+            atomic_write_json(&iso_ws.join("settings.json"), &real_settings).unwrap();
+        }
+        let state = AppState::new(iso_ws.clone());
+
+        // 1. Host key pinning + read-only observation
+        let scanned = ssh::scan_host_key(&endpoint, ssh_port)
             .await
             .expect("scan_host_key failed");
-        println!("SCAN_HOST_KEY ok fp={}", scanned["fingerprint"]);
-        assert_eq!(scanned["host_key"].as_str(), spec["host_key"].as_str());
+        assert_eq!(scanned["host_key"].as_str(), orig_spec["host_key"].as_str());
+        println!("[LIVE 1] Host key pinned match fp={}", scanned["fingerprint"]);
 
-        // 2. Execute read-only SSH observation via handle_observe_node
-        let obs_res = handle_observe_node(&state, "us-gcp-01".to_string())
+        let obs1 = handle_observe_node(&state, node_id.clone())
             .await
-            .expect("handle_observe_node failed");
-        println!("OBSERVE ok guest={}", obs_res["observation"]["guest"]);
+            .expect("initial observe failed");
+        println!(
+            "[LIVE 1] Initial observe ok port_listening={}",
+            obs1["observation"]["guest"]["port_listening"]
+        );
 
-        // 3. Execute live probe (latency/bandwidth) if port is listening, otherwise test latency check cleanly
-        let probe_res = handle_probe_nodes(&state, json!({ "node_id": "us-gcp-01", "speed_test": true })).await;
-        println!("PROBE result={:?}", probe_res);
+        // 2. Stage 1: Plan diffs + persisted cancel blocks subsequent approval
+        let plan_cancel = handle_create_plan(&state, node_id.clone(), "install".to_string())
+            .await
+            .expect("create cancel-test plan");
+        let cancel_digest = plan_cancel["plan"]["digest"].as_str().unwrap().to_string();
+        let cancel_diffs = plan_cancel["plan"]["diffs"].as_array().expect("diffs array");
+        assert!(!cancel_diffs.is_empty(), "plan diffs must not be empty");
+        assert!(plan_cancel["plan"]["created_at"].as_u64().unwrap_or(0) > 0);
+        handle_cancel_plan(&state, cancel_digest.clone())
+            .await
+            .expect("persist cancel plan");
+        assert!(
+            handle_approve_execute(&state, cancel_digest).await.is_err(),
+            "cancelled plan must reject approval"
+        );
+        println!("[LIVE 2] Stage 1 plan diffs ({} items) + persisted cancel verified", cancel_diffs.len());
+
+        // 3. Stage 3: Multi-device independent credentials + single-device revoke isolation
+        let (dev_a, _) = devices::create_device(
+            &iso_ws,
+            &store,
+            &devices::CreateDevicePayload {
+                name: "live-verify-dev-a".to_string(),
+                platform: Some("mobile".to_string()),
+                node_ids: vec![node_id.clone()],
+                wg_public_key: None,
+                generate_ephemeral_wg: Some(true),
+            },
+        )
+        .expect("create dev_a");
+        let (dev_b, _) = devices::create_device(
+            &iso_ws,
+            &store,
+            &devices::CreateDevicePayload {
+                name: "live-verify-dev-b".to_string(),
+                platform: Some("laptop".to_string()),
+                node_ids: vec![node_id.clone()],
+                wg_public_key: None,
+                generate_ephemeral_wg: Some(true),
+            },
+        )
+        .expect("create dev_b");
+
+        let sec_a = store
+            .get(if protocol == "hysteria2" { &dev_a.hy2_password_ref } else { &dev_a.vless_uuid_ref })
+            .expect("dev_a secret");
+        let sec_b = store
+            .get(if protocol == "hysteria2" { &dev_b.hy2_password_ref } else { &dev_b.vless_uuid_ref })
+            .expect("dev_b secret");
+
+        handle_observe_node(&state, node_id.clone()).await.expect("observe before multi-dev");
+        let plan_multi = handle_create_plan(&state, node_id.clone(), "install".to_string())
+            .await
+            .expect("plan multi-dev");
+        let multi_diffs = plan_multi["plan"]["diffs"].as_array().unwrap();
+        assert!(
+            multi_diffs.iter().any(|d| d["field"] == "devices.credentials"),
+            "expected devices.credentials diff in multi-device plan"
+        );
+        let multi_digest = plan_multi["plan"]["digest"].as_str().unwrap().to_string();
+        let multi_res = match handle_approve_execute(&state, multi_digest).await {
+            Ok(v) => v,
+            Err(e) => {
+                if let Ok(logs) = state.logs.lock() {
+                    for entry in logs.iter().take(6) {
+                        println!("[LIVE LOG] {}", entry);
+                    }
+                }
+                panic!("apply multi-dev convergence: {e:?}");
+            }
+        };
+        assert_eq!(multi_res["status"].as_str(), Some("applied"));
+
+        let cur_spec = read_json_optional(&iso_spec_path).unwrap();
+        let probe_a1 = probe_node_async(&cur_spec, &sec_a, false).await.expect("probe dev_a");
+        let probe_b1 = probe_node_async(&cur_spec, &sec_b, false).await.expect("probe dev_b");
+        assert_eq!(probe_a1["ok"].as_bool(), Some(true), "dev_a must connect: {probe_a1}");
+        assert_eq!(probe_b1["ok"].as_bool(), Some(true), "dev_b must connect: {probe_b1}");
+        println!(
+            "[LIVE 3a] Both independent devices connected: dev_a={}ms, dev_b={}ms",
+            probe_a1["latency_ms"], probe_b1["latency_ms"]
+        );
+
+        // Revoke dev_b -> converge -> dev_a MUST still work, dev_b MUST fail!
+        devices::revoke_device(&iso_ws, &store, &dev_b.id).expect("revoke dev_b");
+        handle_observe_node(&state, node_id.clone()).await.expect("observe after revoke");
+        let plan_rev = handle_create_plan(&state, node_id.clone(), "install".to_string())
+            .await
+            .expect("plan after revoke");
+        let rev_digest = plan_rev["plan"]["digest"].as_str().unwrap().to_string();
+        let rev_res = handle_approve_execute(&state, rev_digest)
+            .await
+            .expect("apply revoke convergence");
+        assert_eq!(rev_res["status"].as_str(), Some("applied"));
+
+        let cur_spec2 = read_json_optional(&iso_spec_path).unwrap();
+        let probe_a2 = probe_node_async(&cur_spec2, &sec_a, false).await.expect("probe dev_a after revoke");
+        let probe_b2 = probe_node_async(&cur_spec2, &sec_b, false).await.expect("probe revoked dev_b");
+        assert_eq!(probe_a2["ok"].as_bool(), Some(true), "dev_a must stay connected after dev_b revoked: {probe_a2}");
+        assert_eq!(probe_b2["ok"].as_bool(), Some(false), "revoked dev_b must be rejected: {probe_b2}");
+        println!(
+            "[LIVE 3b] Revoke isolation verified: dev_a ok ({}ms), revoked dev_b rejected (ok=false)",
+            probe_a2["latency_ms"]
+        );
+
+        // 4. Stage 2 & Stage 4: Encrypted backup + cross-device restore + 3-client routing on live node
+        let mut rcfg = routing::preset_routing_config("ai-streaming");
+        rcfg.custom_rules.push(routing::CustomRuleEntry {
+            id: "live-r1".to_string(),
+            rule_type: "DOMAIN-SUFFIX".to_string(),
+            value: "corp.example.internal".to_string(),
+            target: "DIRECT".to_string(),
+            enabled: true,
+            note: "live verify".to_string(),
+        });
+        routing::save_routing_config(&iso_ws, &rcfg).expect("save live routing");
+
+        let clash_yaml = routing::render_clash_yaml(&iso_ws, &store, None, Some("url-test"), Some(&dev_a.id), None)
+            .expect("render clash for dev_a");
+        let sb_json_raw = routing::render_singbox_json(&iso_ws, &store, None, Some("url-test"), Some(&dev_a.id), None)
+            .expect("render singbox for dev_a");
+        let sb_parsed: Value = serde_json::from_str(&sb_json_raw).expect("valid sing-box JSON");
+        let sr_conf = routing::render_shadowrocket_conf(&iso_ws, None).expect("render shadowrocket conf");
+        assert!(clash_yaml.contains("DOMAIN-SUFFIX,corp.example.internal,DIRECT"));
+        assert!(sb_parsed["outbounds"].as_array().unwrap().iter().any(|o| o["tag"] == node_id));
+        assert!(sr_conf.contains("DOMAIN-SUFFIX,corp.example.internal,DIRECT"));
+        println!("[LIVE 4] Stage 4 three-client routing compilation verified for live node + device");
+
+        let bk = backup::create_backup(&iso_ws, &store, None).expect("create live encrypted backup");
+        let bk_verify = backup::verify_backup_in_workspace(&iso_ws, &bk.id, None).expect("verify backup");
+        assert_eq!(bk_verify["ok"].as_bool(), Some(true));
+        let bk_dry = backup::dry_run_restore(&iso_ws, &store, &bk.id, None, None).expect("dry-run restore");
+        assert_eq!(bk_dry["nodes_count"].as_u64(), Some(1));
+        let kit = backup::export_recovery_kit(&iso_ws, &store).expect("export recovery kit");
+        let dst_ws = temp_dir("live-v020-restore-dst");
+        let dst_sec = temp_dir("live-v020-restore-sec");
+        let dst_store = LocalSecretStore::new(&dst_sec);
+        let restored = backup::apply_restore(
+            &dst_ws,
+            &dst_store,
+            &bk.path,
+            kit["age_secret_key"].as_str(),
+            kit["trusted_signing_public_key_hex"].as_str(),
+            false,
+        )
+        .expect("cross-device restore of live backup");
+        assert_eq!(restored["nodes_count"].as_u64(), Some(1));
+        println!(
+            "[LIVE 5] Stage 2 age+Ed25519 backup (G{}) + verify + dry-run + cross-device restore (G{}) verified",
+            bk.generation, restored["new_generation"]
+        );
+
+        // Revoke temporary dev_a & backup keys in default store
+        devices::revoke_device(&iso_ws, &store, &dev_a.id).expect("revoke dev_a");
+        if let Some(auth) = backup::load_authority(&iso_ws) {
+            let _ = store.revoke(&auth.age_identity_ref);
+            let _ = store.revoke(&auth.signing_key_ref);
+        }
+
+        // 5. Stage 1: R3 uninstall -> verify remote purged -> clean restore to original spec + speed probe
+        let _ = std::fs::remove_file(iso_ws.join("devices.json"));
+        atomic_write_json(&iso_spec_path, &orig_spec).unwrap();
+
+        handle_observe_node(&state, node_id.clone()).await.expect("observe before uninstall");
+        let plan_un = handle_create_plan(&state, node_id.clone(), "uninstall".to_string())
+            .await
+            .expect("create R3 uninstall plan");
+        let un_digest = plan_un["plan"]["digest"].as_str().unwrap().to_string();
+        let un_res = handle_approve_execute(&state, un_digest)
+            .await
+            .expect("execute R3 uninstall");
+        assert_eq!(un_res["status"].as_str(), Some("applied"));
+
+        let obs_after_un = handle_observe_node(&state, node_id.clone())
+            .await
+            .expect("observe after uninstall");
+        assert_eq!(obs_after_un["observation"]["guest"]["port_listening"].as_bool(), Some(false));
+        assert!(obs_after_un["observation"]["guest"]["owner"].is_null());
+        println!("[LIVE 6a] Stage 1 R3 uninstall verified: port_listening=false, owner=null");
+
+        // Re-install clean original single-user config so the node is fully restored & healthy!
+        let plan_restore = handle_create_plan(&state, node_id.clone(), "install".to_string())
+            .await
+            .expect("create clean re-install plan");
+        let restore_digest = plan_restore["plan"]["digest"].as_str().unwrap().to_string();
+        let restore_res = handle_approve_execute(&state, restore_digest)
+            .await
+            .expect("execute clean re-install");
+        assert_eq!(restore_res["status"].as_str(), Some("applied"));
+
+        let final_probe = handle_probe_nodes(&state, json!({ "node_id": node_id, "speed_test": true }))
+            .await
+            .expect("final speed probe");
+        assert_eq!(final_probe["ok"].as_bool(), Some(true), "final probe failed: {final_probe}");
+        let r0 = &final_probe["results"][0];
+        println!(
+            "[LIVE 6b] Clean re-install + speed probe verified: latency={}ms download={}Mbps",
+            r0["latency_ms"], r0["download_mbps"]
+        );
+
+        // Refresh observation.json in real ~/.pvm-workspace so user's desktop app sees fresh healthy state.
+        let real_state = AppState::new(real_ws);
+        let real_obs = handle_observe_node(&real_state, node_id.clone())
+            .await
+            .expect("refresh real workspace observation");
+        assert_eq!(real_obs["observation"]["guest"]["port_listening"].as_bool(), Some(true));
+        println!("[LIVE 7] Real ~/.pvm-workspace observation refreshed & {node_id} healthy");
+
+        let _ = std::fs::remove_dir_all(&iso_ws);
+        let _ = std::fs::remove_dir_all(&dst_ws);
+        let _ = std::fs::remove_dir_all(&dst_sec);
     }
 }

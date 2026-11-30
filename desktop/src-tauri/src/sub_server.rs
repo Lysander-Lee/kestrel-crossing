@@ -90,6 +90,8 @@ impl SubscriptionManager {
     pub async fn start(
         &self,
         yaml_content: String,
+        singbox_json_content: String,
+        shadowrocket_conf_content: String,
         uri_base64_content: String,
         preferred_port: u16,
         ttl_seconds: u64,
@@ -152,6 +154,8 @@ impl SubscriptionManager {
                     accept_res = listener.accept() => {
                         let Ok((mut stream, _)) = accept_res else { break };
                         let yaml_ref = yaml_content.clone();
+                        let sb_ref = singbox_json_content.clone();
+                        let sr_conf_ref = shadowrocket_conf_content.clone();
                         let uri_b64_ref = uri_base64_content.clone();
                         let token_ref = token.clone();
                         let state_ref = Arc::clone(&shared);
@@ -203,31 +207,57 @@ impl SubscriptionManager {
                                 };
                                 if allow {
                                     let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
+                                    let wants_singbox_explicit = query.split('&').any(|p| {
+                                        matches!(p, "format=singbox" | "format=json")
+                                    });
+                                    let wants_sr_conf_explicit = query.split('&').any(|p| {
+                                        matches!(p, "format=shadowrocket-conf" | "format=conf")
+                                    });
                                     let wants_uri_explicit = query.split('&').any(|p| {
                                         matches!(p, "format=uri" | "format=base64" | "format=shadowrocket")
                                     });
                                     let wants_clash_explicit = query.split('&').any(|p| {
                                         matches!(p, "format=clash" | "format=yaml")
                                     });
+                                    let ua_prefers_singbox = !wants_clash_explicit
+                                        && !wants_uri_explicit
+                                        && !wants_sr_conf_explicit
+                                        && ["sing-box", "sfa", "sfi", "hiddify"]
+                                            .iter()
+                                            .any(|kw| user_agent.contains(kw));
                                     let ua_prefers_uri = !wants_clash_explicit
+                                        && !wants_singbox_explicit
+                                        && !wants_sr_conf_explicit
                                         && ["shadowrocket", "quantumult", "v2ray", "streisand"]
                                             .iter()
                                             .any(|kw| user_agent.contains(kw));
-                                    let use_uri_format = wants_uri_explicit || ua_prefers_uri;
 
-                                    let (content_type, disposition, body_str) = if use_uri_format {
-                                        (
-                                            "text/plain; charset=utf-8",
-                                            "inline",
-                                            uri_b64_ref.as_str(),
-                                        )
-                                    } else {
-                                        (
-                                            "text/yaml; charset=utf-8",
-                                            "attachment; filename=\"Personal VPN Manager.yaml\"",
-                                            yaml_ref.as_str(),
-                                        )
-                                    };
+                                    let (content_type, disposition, body_str) =
+                                        if wants_singbox_explicit || ua_prefers_singbox {
+                                            (
+                                                "application/json; charset=utf-8",
+                                                "attachment; filename=\"Kestrel-Crossing-singbox.json\"",
+                                                sb_ref.as_str(),
+                                            )
+                                        } else if wants_sr_conf_explicit {
+                                            (
+                                                "text/plain; charset=utf-8",
+                                                "attachment; filename=\"Kestrel-Crossing.conf\"",
+                                                sr_conf_ref.as_str(),
+                                            )
+                                        } else if wants_uri_explicit || ua_prefers_uri {
+                                            (
+                                                "text/plain; charset=utf-8",
+                                                "inline",
+                                                uri_b64_ref.as_str(),
+                                            )
+                                        } else {
+                                            (
+                                                "text/yaml; charset=utf-8",
+                                                "attachment; filename=\"Personal VPN Manager.yaml\"",
+                                                yaml_ref.as_str(),
+                                            )
+                                        };
                                     let body = body_str.as_bytes();
                                     let resp = format!(
                                         "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Disposition: {disposition}\r\nprofile-update-interval: 24\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

@@ -7,6 +7,7 @@ import {
   Loader2,
   Lock,
   Monitor,
+  PowerOff,
   Shield,
   Terminal,
   Trash2,
@@ -30,6 +31,7 @@ interface NodeDrawerProps {
   onOpenLogs: (id: string) => void;
   onDelete: (id: string) => void;
   onCreatePlan: (id: string) => void;
+  onUninstallPlan: (id: string) => void;
 }
 
 export function NodeDrawer({
@@ -44,10 +46,15 @@ export function NodeDrawer({
   onOpenLogs,
   onDelete,
   onCreatePlan,
+  onUninstallPlan,
 }: NodeDrawerProps) {
   if (!node) return null;
 
-  const boundDevices = devices.filter((d) => d.nodeId === node.id && d.status !== "revoked").length;
+  const boundDevices = devices.filter(
+    (d) =>
+      d.status !== "revoked" &&
+      (Array.isArray(d.nodeIds) ? d.nodeIds.includes(node.id) : d.nodeId === node.id)
+  ).length;
   const statusLabel =
     node.status === "ok"
       ? translate(lang, "drawer.healthy")
@@ -288,6 +295,17 @@ export function NodeDrawer({
             className="icon-btn btn-spring"
           >
             <Terminal className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={gateBlocked}
+            onClick={() => onUninstallPlan(node.id)}
+            title={translate(lang, "drawer.uninstallBtn")}
+            aria-label={translate(lang, "drawer.uninstallBtn")}
+            className="icon-btn btn-spring disabled:opacity-40 disabled:cursor-not-allowed"
+            style={{ color: "var(--warn)" }}
+          >
+            <PowerOff className="w-3.5 h-3.5" />
           </button>
           <button
             type="button"

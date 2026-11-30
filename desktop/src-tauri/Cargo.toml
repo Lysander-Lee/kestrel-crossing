@@ -13,15 +13,19 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 aes-gcm = "0.10"
+age = { version = "0.11", features = ["armor"] }
 base64 = "0.22"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+flate2 = "1"
 hex = "0.4"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 russh = { version = "0.65", default-features = false, features = ["ring", "rsa", "flate2"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+tar = "0.4"
 tauri = { version = "2", features = [] }
 tokio = { version = "1", features = ["full"] }
 uuid = { version = "1", features = ["v4"] }

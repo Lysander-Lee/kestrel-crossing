@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -354,6 +355,11 @@ def desired_config(params: dict) -> dict:
         if type(skip) is not bool:
             raise Blocked("skip_cert_verify must be a boolean.")
         cfg["skip_cert_verify"] = skip
+    users_hash = params.get("users_hash")
+    if isinstance(users_hash, str) and users_hash:
+        if not re.fullmatch(r"[0-9a-f]{64}", users_hash):
+            raise Blocked("Invalid users_hash.")
+        cfg["users_hash"] = users_hash
     return cfg
 
 
@@ -363,20 +369,32 @@ def render_singbox_config(
     reality_private_key: str | None = None,
     uuid_str: str | None = None,
     password: str | None = None,
+    client_users: list[dict] | None = None,
 ) -> bytes:
     proto = desired["protocol"]
     if proto == "vless-reality":
-        if not reality_private_key or not uuid_str:
-            raise Blocked("VLESS+Reality requires private key and UUID.")
-        user: dict = {"name": "pvm-default", "uuid": uuid_str}
-        if desired.get("flow"):
-            user["flow"] = desired["flow"]
+        if not reality_private_key:
+            raise Blocked("VLESS+Reality requires private key.")
+        users: list[dict] = []
+        if client_users:
+            for item in client_users:
+                u: dict = {"name": str(item["name"]), "uuid": str(item["uuid"])}
+                if desired.get("flow"):
+                    u["flow"] = desired["flow"]
+                users.append(u)
+        else:
+            if not uuid_str:
+                raise Blocked("VLESS+Reality requires client UUID.")
+            u = {"name": "pvm-default", "uuid": uuid_str}
+            if desired.get("flow"):
+                u["flow"] = desired["flow"]
+            users.append(u)
         inbound = {
             "type": "vless",
             "tag": "pvm-vless-in",
             "listen": "::",
             "listen_port": desired["listen_port"],
-            "users": [user],
+            "users": users,
             "tls": {
                 "enabled": True,
                 "server_name": desired["sni"],
@@ -392,16 +410,20 @@ def render_singbox_config(
             },
         }
     elif proto == "hysteria2":
-        if not password:
-            raise Blocked("Hysteria2 requires a password.")
+        users = []
+        if client_users:
+            for item in client_users:
+                users.append({"name": str(item["name"]), "password": str(item["password"])})
+        else:
+            if not password:
+                raise Blocked("Hysteria2 requires a password.")
+            users.append({"name": "pvm-default", "password": password})
         inbound = {
             "type": "hysteria2",
             "tag": "pvm-hy2-in",
             "listen": "::",
             "listen_port": desired["listen_port"],
-            "users": [
-                {"name": "pvm-default", "password": password},
-            ],
+            "users": users,
             "tls": {
                 "enabled": True,
                 "alpn": ["h3"],
@@ -502,18 +524,26 @@ def validate_owned_files(owner: dict) -> bool:
     try:
         parsed = json.loads(cfg_raw.decode("utf-8"))
         inb = parsed["inbounds"][0]
+        users = inb["users"]
+        if not isinstance(users, list) or not users:
+            return False
     except Exception:
         return False
+
+    is_default_single = len(users) == 1 and users[0].get("name") == "pvm-default" and not desired.get("users_hash")
 
     if desired["protocol"] == "vless-reality":
         if inb.get("type") != "vless":
             return False
         try:
             priv = inb["tls"]["reality"]["private_key"]
-            uuid_val = inb["users"][0]["uuid"]
-        except (KeyError, IndexError, TypeError):
+            if is_default_single:
+                uuid_val = users[0]["uuid"]
+                expected_cfg = render_singbox_config(desired, reality_private_key=priv, uuid_str=uuid_val)
+            else:
+                expected_cfg = render_singbox_config(desired, reality_private_key=priv, client_users=users)
+        except (KeyError, IndexError, TypeError, Blocked):
             return False
-        expected_cfg = render_singbox_config(desired, reality_private_key=priv, uuid_str=uuid_val)
         try:
             verify_reality_keypair(priv, desired["reality_public_key"])
         except NativeFailure:
@@ -523,10 +553,13 @@ def validate_owned_files(owner: dict) -> bool:
         if inb.get("type") != "hysteria2":
             return False
         try:
-            pw = inb["users"][0]["password"]
-        except (KeyError, IndexError, TypeError):
+            if is_default_single:
+                pw = users[0]["password"]
+                expected_cfg = render_singbox_config(desired, password=pw)
+            else:
+                expected_cfg = render_singbox_config(desired, client_users=users)
+        except (KeyError, IndexError, TypeError, Blocked):
             return False
-        expected_cfg = render_singbox_config(desired, password=pw)
         tls_ok = os.path.lexists(HY2_CERT_PATH) and os.path.lexists(HY2_KEY_PATH)
 
     return (
@@ -583,10 +616,10 @@ def observe(node_id: str, listen_port: int = 443, protocol: str = "vless-reality
     }
 
 
-def ensure_environment(observation: dict) -> None:
+def ensure_environment(observation: dict, *, allow_reconcile_pending: bool = False) -> None:
     if (observation["os_id"], observation["os_version"]) not in SUPPORTED_OS:
         raise Blocked("Host OS is outside the supported Ubuntu 22.04/24.04 or Debian 12 baseline.")
-    if observation["pending"]:
+    if observation["pending"] and not allow_reconcile_pending:
         raise Blocked("A previous sing-box operation is pending. Reconcile manually before writing.")
 
 
@@ -730,7 +763,7 @@ def stop_services() -> None:
         raise Blocked("Dedicated sing-box firewall table is still present after stop.")
 
 
-def write_pending(request: dict, observation: dict) -> None:
+def write_pending(request: dict, observation: dict, *, overwrite: bool = False) -> None:
     require_directory(DATA_DIR, 0o700)
     save(
         PENDING_PATH,
@@ -743,6 +776,7 @@ def write_pending(request: dict, observation: dict) -> None:
             }
         ),
         0o600,
+        overwrite=overwrite,
     )
 
 
@@ -775,24 +809,50 @@ def apply_install(request: dict, observation: dict) -> str:
     proto = desired["protocol"]
     private_key = request.get("private_key")
     client_secret = request.get("client_secret")
+    raw_users = request.get("client_users")
+    client_users: list[dict] | None = None
+    if isinstance(raw_users, list) and raw_users:
+        client_users = []
+        for item in raw_users:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"]:
+                raise Blocked("Invalid client_users entry.")
+            client_users.append(item)
 
     if proto == "vless-reality":
-        if not isinstance(private_key, str) or not isinstance(client_secret, str):
-            raise Blocked("VLESS+Reality install requires private_key and client_secret UUID.")
-        try:
-            uuid.UUID(client_secret)
-        except ValueError as err:
-            raise Blocked("Invalid VLESS client UUID.") from err
+        if not isinstance(private_key, str):
+            raise Blocked("VLESS+Reality install requires private_key.")
+        if client_users:
+            for item in client_users:
+                u = item.get("uuid")
+                if not isinstance(u, str):
+                    raise Blocked("Invalid VLESS device UUID.")
+                try:
+                    uuid.UUID(u)
+                except ValueError as err:
+                    raise Blocked("Invalid VLESS device UUID.") from err
+        else:
+            if not isinstance(client_secret, str):
+                raise Blocked("VLESS+Reality install requires client_secret UUID.")
+            try:
+                uuid.UUID(client_secret)
+            except ValueError as err:
+                raise Blocked("Invalid VLESS client UUID.") from err
         verify_reality_keypair(private_key, desired["reality_public_key"])
     elif proto == "hysteria2":
-        if not isinstance(client_secret, str) or not client_secret:
+        if client_users:
+            for item in client_users:
+                pw = item.get("password")
+                if not isinstance(pw, str) or not pw:
+                    raise Blocked("Invalid Hysteria2 device password.")
+        elif not isinstance(client_secret, str) or not client_secret:
             raise Blocked("Hysteria2 install requires client_secret password.")
 
     transitioning = False
-    if observation["owner"] is not None:
-        same_owner = observation["owner"].get("node_id") == request["node_id"]
+    if observation["owner"] is not None or observation["pending"]:
+        same_owner = observation["owner"] is not None and observation["owner"].get("node_id") == request["node_id"]
         if (
             same_owner
+            and not observation["pending"]
             and observation["managed_files_valid"]
             and observation["dedicated_table"] == observation["owner"]["table"]
             and runtime_is_current(observation, observation["owner"]["config"])
@@ -800,7 +860,7 @@ def apply_install(request: dict, observation: dict) -> str:
         ):
             return "applied"
         transitioning = True
-        write_pending(request, observation)
+        write_pending(request, observation, overwrite=bool(observation["pending"]))
         stop_services()
         for path in reversed(ALL_FILES):
             erase(path)
@@ -822,9 +882,14 @@ def apply_install(request: dict, observation: dict) -> str:
             written.extend([HY2_KEY_PATH, HY2_CERT_PATH])
 
         cfg_bytes = (
-            render_singbox_config(desired, reality_private_key=private_key, uuid_str=client_secret)
+            render_singbox_config(
+                desired,
+                reality_private_key=private_key,
+                uuid_str=client_secret,
+                client_users=client_users,
+            )
             if proto == "vless-reality"
-            else render_singbox_config(desired, password=client_secret)
+            else render_singbox_config(desired, password=client_secret, client_users=client_users)
         )
         targets = [
             (RULESET_PATH, render_rules(desired), 0o600),
@@ -856,6 +921,11 @@ def apply_install(request: dict, observation: dict) -> str:
         return "rolled_back"
 
     actual = observe(request["node_id"], listen_port=desired["listen_port"], protocol=proto)
+    for _ in range(10):
+        if runtime_is_current(actual, desired):
+            break
+        time.sleep(0.3)
+        actual = observe(request["node_id"], listen_port=desired["listen_port"], protocol=proto)
     if not runtime_is_current(actual, desired):
         raise Blocked("Post-install sing-box verification failed. Preserve pending state for review.")
 
@@ -872,18 +942,20 @@ def apply_install(request: dict, observation: dict) -> str:
             }
         ),
         0o600,
-        overwrite=transitioning,
+        overwrite=transitioning or os.path.lexists(OWNER_PATH),
     )
     erase(PENDING_PATH)
     return "applied"
 
 
 def apply_uninstall(request: dict, observation: dict) -> str:
-    if observation["owner"] is None:
+    if observation["owner"] is None and not observation["pending"]:
         ensure_fresh(observation)
         return "applied"
-    owner_cfg = observation["owner"]["config"]
-    write_pending(request, observation)
+    owner_cfg = (observation["owner"] or {}).get("config") or request.get("config") or {}
+    listen_port = int(owner_cfg.get("listen_port", 443))
+    proto = owner_cfg.get("protocol", "vless-reality")
+    write_pending(request, observation, overwrite=bool(observation["pending"]))
     stop_services()
     for path in reversed(ALL_FILES):
         erase(path)
@@ -892,8 +964,8 @@ def apply_uninstall(request: dict, observation: dict) -> str:
     ensure_fresh(
         observe(
             request["node_id"],
-            listen_port=owner_cfg["listen_port"],
-            protocol=owner_cfg["protocol"],
+            listen_port=listen_port,
+            protocol=proto,
         )
     )
     erase(PENDING_PATH)
@@ -924,7 +996,7 @@ def main() -> int:
         baseline = observe(node_id, listen_port=listen_port, protocol=proto)
         if baseline != request["baseline"]:
             raise Blocked("Observed state drifted from the approved plan baseline.")
-        ensure_environment(baseline)
+        ensure_environment(baseline, allow_reconcile_pending=bool(request["baseline"].get("pending")))
         status = apply_install(request, baseline) if action == "install" else apply_uninstall(request, baseline)
         after = observe(node_id, listen_port=listen_port, protocol=proto)
         print(json.dumps({"status": status, "baseline": after}, ensure_ascii=True, separators=(",", ":")))
@@ -1126,6 +1198,13 @@ def key_bytes(raw: str) -> bytes:
     return decoded
 
 
+def effective_peers(desired: dict) -> list[dict]:
+    peers = desired.get("peers")
+    if isinstance(peers, list) and peers:
+        return peers
+    return [{"public_key": desired["peer_public_key"], "allowed_ips": desired["peer_address"]}]
+
+
 def desired_config(params: dict) -> dict:
     try:
         server = ipaddress.IPv4Interface(params["server_address"])
@@ -1161,7 +1240,7 @@ def desired_config(params: dict) -> dict:
     ipv4_egress = params.get("ipv4_egress", False)
     if type(ipv4_egress) is not bool:
         raise Blocked("ipv4_egress must be a boolean.")
-    return {
+    cfg: dict = {
         "revision": params["revision"],
         "listen_port": listen_port,
         "server_address": params["server_address"],
@@ -1171,23 +1250,66 @@ def desired_config(params: dict) -> dict:
         "peer_public_key": params["peer_public_key"],
         "ipv4_egress": ipv4_egress,
     }
+    raw_peers = params.get("peers")
+    if isinstance(raw_peers, list) and raw_peers:
+        seen_keys: set[str] = set()
+        seen_ips: set[str] = set()
+        norm_peers: list[dict] = []
+        for entry in raw_peers:
+            if not isinstance(entry, dict):
+                raise Blocked("Invalid peer entry.")
+            pk = entry.get("public_key", "")
+            ip_raw = entry.get("allowed_ips", "")
+            key_bytes(pk)
+            if pk == params["server_public_key"] or pk in seen_keys:
+                raise Blocked("Duplicate or conflicting peer public key.")
+            try:
+                p_iface = ipaddress.IPv4Interface(ip_raw)
+            except (TypeError, ValueError) as err:
+                raise Blocked("Invalid peer allowed_ips.") from err
+            if (
+                str(p_iface) != ip_raw
+                or p_iface.network.prefixlen != 32
+                or p_iface.ip == server.ip
+                or p_iface.ip not in server.network
+                or p_iface.ip in (server.network.network_address, server.network.broadcast_address)
+                or ip_raw in seen_ips
+            ):
+                raise Blocked("Peer allowed_ips must be a unique /32 inside server subnet.")
+            seen_keys.add(pk)
+            seen_ips.add(ip_raw)
+            norm_peers.append({"public_key": pk, "allowed_ips": ip_raw})
+        norm_peers.sort(key=lambda x: (x["public_key"], x["allowed_ips"]))
+        cfg["peers"] = norm_peers
+    peers_hash = params.get("peers_hash")
+    if isinstance(peers_hash, str) and peers_hash:
+        if not re.fullmatch(r"[0-9a-f]{64}", peers_hash):
+            raise Blocked("Invalid peers_hash.")
+        cfg["peers_hash"] = peers_hash
+    return cfg
 
 
 def render_config(desired: dict, private_key: str) -> bytes:
-    return (
+    blocks = [
         "[Interface]\n"
         f"Address = {desired['server_address']}\n"
         f"ListenPort = {desired['listen_port']}\n"
-        f"PrivateKey = {private_key}\n\n"
-        "[Peer]\n"
-        f"PublicKey = {desired['peer_public_key']}\n"
-        f"AllowedIPs = {desired['peer_address']}\n"
-    ).encode("ascii")
+        f"PrivateKey = {private_key}\n"
+    ]
+    for peer in effective_peers(desired):
+        blocks.append(
+            "[Peer]\n"
+            f"PublicKey = {peer['public_key']}\n"
+            f"AllowedIPs = {peer['allowed_ips']}\n"
+        )
+    return "\n".join(blocks).encode("ascii")
 
 
 def render_rules(desired: dict, egress_interface: str) -> bytes:
     server = ipaddress.IPv4Interface(desired["server_address"]).ip
     port = desired["listen_port"]
+    peer_addrs = [p["allowed_ips"] for p in effective_peers(desired)]
+    peer_expr = peer_addrs[0] if len(peer_addrs) == 1 else "{ " + ", ".join(peer_addrs) + " }"
     source_rule = (
         ""
         if desired["source_cidr"] == "0.0.0.0/0"
@@ -1199,14 +1321,14 @@ def render_rules(desired: dict, egress_interface: str) -> bytes:
         iifname "wg0" meta nfproto != ipv4 drop
         oifname "wg0" meta nfproto != ipv4 drop
         iifname "wg0" ip daddr {{ 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }} drop
-        iifname "wg0" oifname "{egress_interface}" ip saddr {desired['peer_address']} accept
-        iifname "{egress_interface}" oifname "wg0" ip daddr {desired['peer_address']} ct state established,related accept
+        iifname "wg0" oifname "{egress_interface}" ip saddr {peer_expr} accept
+        iifname "{egress_interface}" oifname "wg0" ip daddr {peer_expr} ct state established,related accept
         iifname "wg0" drop
         oifname "wg0" drop
     }}
     chain postrouting {{
         type nat hook postrouting priority 100; policy accept;
-        oifname "{egress_interface}" ip saddr {desired['peer_address']} masquerade
+        oifname "{egress_interface}" ip saddr {peer_expr} masquerade
     }}"""
     else:
         forward_block = """    chain forward {
@@ -1219,7 +1341,7 @@ table inet {FIREWALL_TABLE} {{
     chain input {{
         type filter hook input priority -5; policy accept;
         meta nfproto ipv6 udp dport {port} drop
-{source_rule}        iifname "wg0" ip saddr {desired['peer_address']} ip daddr {server} icmp type echo-request accept
+{source_rule}        iifname "wg0" ip saddr {peer_expr} ip daddr {server} icmp type echo-request accept
         iifname "wg0" drop
     }}
 {forward_block}
@@ -1407,11 +1529,12 @@ def ensure_routes(desired: dict, observation: dict):
 def runtime_is_current(observation: dict, desired: dict) -> bool:
     wg_unit = observation["units"][WG_SERVICE]
     fw_unit = observation["units"][FIREWALL_SERVICE]
+    expected_peers = sorted([[p["public_key"], p["allowed_ips"]] for p in effective_peers(desired)])
     return (
         observation["wg0_exists"]
         and observation["udp_port_listening"]
         and observation["wg0_public_key"] == desired["server_public_key"]
-        and observation["wg0_peers"] == [[desired["peer_public_key"], desired["peer_address"]]]
+        and observation["wg0_peers"] == expected_peers
         and observation["wg0_listen_port"] == str(desired["listen_port"])
         and observation["wg0_addresses"] == [desired["server_address"]]
         and wg_unit["ActiveState"] == "active"
@@ -1581,6 +1704,19 @@ def apply_uninstall(request: dict, observation: dict):
     return "applied"
 
 
+def collect_wg_telemetry() -> dict:
+    handshakes: dict[str, int] = {}
+    try:
+        out = run(WG, "show", "wg0", "latest-handshakes", codes=(0, 1))
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1].isdigit():
+                handshakes[parts[0]] = int(parts[1])
+    except Exception:
+        pass
+    return {"wg0_handshakes": handshakes}
+
+
 def main() -> int:
     try:
         request = json.load(sys.stdin)
@@ -1591,7 +1727,14 @@ def main() -> int:
         listen_port = int((request.get("config") or {}).get("listen_port", 51820))
         if action == "observe":
             baseline = observe(node_id, listen_port=listen_port)
-            print(json.dumps({"status": "observed", "baseline": baseline}, ensure_ascii=True, separators=(",", ":")))
+            telemetry = collect_wg_telemetry() if baseline.get("wg0_exists") else {}
+            print(
+                json.dumps(
+                    {"status": "observed", "baseline": baseline, "telemetry": telemetry},
+                    ensure_ascii=True,
+                    separators=(",", ":"),
+                )
+            )
             return 0
         if action not in ("install", "uninstall"):
             raise Blocked("Unsupported action.")

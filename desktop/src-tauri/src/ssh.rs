@@ -345,7 +345,8 @@ async fn connect_pinned_session(
     match res {
         Ok(handle) => Ok(handle),
         Err(e) => {
-            if !verified.load(Ordering::Acquire) {
+            let was_verified = verified.load(Ordering::Acquire);
+            if !was_verified {
                 let lower = e.to_string().to_ascii_lowercase();
                 if lower.contains("unknown key") || lower.contains("reject") || lower.contains("kex") {
                     return Err("SSH 主机公钥校验失败：远端公钥与本地固定值不匹配（可能重装或存在中间人风险）。".to_string());
@@ -358,7 +359,7 @@ async fn connect_pinned_session(
             } else if lower.contains("timed out") || lower.contains("timeout") {
                 Err("SSH 连接超时：请确认云防火墙已放行 SSH 端口且节点处于运行状态。".to_string())
             } else {
-                Err(format!("SSH 握手失败：{msg}"))
+                Err(format!("SSH 握手失败（verified={was_verified}）：{e:?}"))
             }
         }
     }
@@ -562,7 +563,7 @@ async fn dispatch_ssh(
     Ok(evidence)
 }
 
-pub async fn observe_remote(spec: &Value, auth: &SshAuth) -> Result<Value, String> {
+pub async fn observe_remote_with_telemetry(spec: &Value, auth: &SshAuth) -> Result<(Value, Value), String> {
     let protocol = spec.get("protocol").and_then(|v| v.as_str()).unwrap_or("wireguard");
     let default_port = if protocol == "wireguard" {
         51820
@@ -590,21 +591,29 @@ pub async fn observe_remote(spec: &Value, auth: &SshAuth) -> Result<Value, Strin
     if evidence.get("status").and_then(|v| v.as_str()) != Some("observed") {
         return Err("Unexpected observation status from remote agent.".to_string());
     }
-    evidence
+    let baseline = evidence
         .get("baseline")
         .cloned()
-        .ok_or_else(|| "Missing baseline in observation response.".to_string())
+        .ok_or_else(|| "Missing baseline in observation response.".to_string())?;
+    let telemetry = evidence.get("telemetry").cloned().unwrap_or_else(|| json!({}));
+    Ok((baseline, telemetry))
+}
+
+pub async fn observe_remote(spec: &Value, auth: &SshAuth) -> Result<Value, String> {
+    let (baseline, _) = observe_remote_with_telemetry(spec, auth).await?;
+    Ok(baseline)
 }
 
 pub async fn mutate_remote(
     plan: &Value,
     private_key: Option<&[u8]>,
     client_secret: Option<&[u8]>,
+    extra_creds: Option<&crate::devices::NodeRemoteCredentials>,
     auth: &SshAuth,
 ) -> Result<Value, String> {
     let spec = plan.get("spec").ok_or_else(|| "Plan missing spec.".to_string())?;
     let protocol = spec.get("protocol").and_then(|v| v.as_str()).unwrap_or("wireguard");
-    let config = match protocol {
+    let mut config = match protocol {
         "vless-reality" => json!({
             "protocol": "vless-reality",
             "revision": spec["revision"],
@@ -636,6 +645,21 @@ pub async fn mutate_remote(
         other => return Err(format!("Unsupported protocol for SSH dispatch: {other}")),
     };
 
+    if let Some(creds) = extra_creds {
+        if !creds.devices_digest.is_empty() {
+            if let Some(cfg_obj) = config.as_object_mut() {
+                if protocol == "wireguard" {
+                    if !creds.wg_peers.is_empty() {
+                        cfg_obj.insert("peers".to_string(), json!(creds.wg_peers));
+                        cfg_obj.insert("peers_hash".to_string(), json!(creds.devices_digest));
+                    }
+                } else if !creds.singbox_users.is_empty() {
+                    cfg_obj.insert("users_hash".to_string(), json!(creds.devices_digest));
+                }
+            }
+        }
+    }
+
     let mut request = json!({
         "action": plan["action"],
         "node_id": spec["node_id"],
@@ -643,6 +667,14 @@ pub async fn mutate_remote(
         "baseline": plan["observation"]["guest"],
         "config": config,
     });
+    if let Some(creds) = extra_creds {
+        if protocol != "wireguard" && !creds.singbox_users.is_empty() {
+            request
+                .as_object_mut()
+                .expect("obj")
+                .insert("client_users".to_string(), json!(creds.singbox_users));
+        }
+    }
     if let Some(pk) = private_key {
         let encoded = if protocol == "vless-reality" {
             URL_SAFE_NO_PAD.encode(pk)
