@@ -1,3 +1,14 @@
+## v0.2.1
+
+### Improvements & Fixes
+- **Proxy & Routing Experience**:
+  - Redesigned **Proxy Outbounds** into mutually-exclusive collapsible accordion sections (`Default Outbound` expanded by default, scenario groups collapsible) with group filter pills, quick search for large node lists, and clean icon-only action buttons.
+  - Enabled **bidirectional sync** between **Routing** scenario rules and **Proxy** outbound cards (with debounced auto-save in **Routing**).
+  - Split the sidebar **Proxy Capsule** into independent **System Proxy** and **TUN** toggle switches and updated the **Devices** counter to `active/total`.
+- **Forms, Layout & Localization**:
+  - Replaced native dropdowns with a searchable `PillSelect` component, added host/IP/required validation and quick-fill examples to Node/Device modals, fixed toast z-index above modals, and prevented table action clipping at `1280×800`.
+  - Updated copy to region-neutral wording, localized built-in scenario names and relative timestamps in `en-US`, and fixed Windows release packaging (`fetch-mihomo.mjs` `pwsh.exe`).
+
 ## v0.2.0
 
 ### Highlights

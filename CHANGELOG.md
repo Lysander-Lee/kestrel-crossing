@@ -4,6 +4,15 @@ All notable changes to **Kestrel Crossing** will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-01
+
+### Changed
+- **Unified Accordion Outbound Control & Bidirectional Sync**: Refactored `ProxyView` default and scenario outbound groups into mutually-exclusive collapsible accordion cards with group filters and search (`>6` nodes), simplified secondary toolbar/action buttons to icon-only controls, switched `RoutingView` rule changes to debounced auto-save, and implemented bidirectional outbound sync between `RoutingView` and `ProxyView` across both Rust backend and React frontend.
+- **Refined Desktop Controls & Localization**: Upgraded `--font-sans` / `--font-mono` stacks, extracted reusable searchable `PillSelect` component, split `ProxyCapsule` into independent System Proxy and TUN toggle switches, removed the decorative DPAPI/Keychain sidebar badge, updated device count badge to `active/total`, and adopted region-neutral copy with full `en-US` localization for scenario groups and timestamps.
+
+### Fixed
+- **Form Validation, Modal Stacking & Table Layout**: Added strict host/IP/required field validation and sample-fill helpers in `NodeModal` and `DeviceModal`, moved `<ToastHost />` above modal backdrops, fixed `1280×800` horizontal clipping in `NodesView` / `DevicesView`, ensured consistent SSH user fallback (`pvm`) in `NodeDrawer`, and fixed Windows CI PowerShell version conflicts in `desktop/scripts/fetch-mihomo.mjs` (`pwsh.exe`).
+
 ## [0.2.0] - 2026-11-30
 
 ### Added
