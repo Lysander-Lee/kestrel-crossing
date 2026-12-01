@@ -582,7 +582,7 @@ export function SettingsModal({
                           className="mono font-semibold px-1.5 py-0.5 rounded text-[11px]"
                           style={{ background: "var(--badge-bg)", color: "var(--foreground)" }}
                         >
-                          v{settings.appVersion || "0.1.1"}
+                          v{settings.appVersion || "0.2.0"}
                         </span>
                       </div>
                     </div>
@@ -667,7 +667,7 @@ export function SettingsModal({
                           <Check className="w-3.5 h-3.5" />
                           <span>
                             {translate(lang, "settings.updates.statusUpToDate")} (v
-                            {updateState.result.latest_version || settings.appVersion || "0.1.1"})
+                            {updateState.result.latest_version || settings.appVersion || "0.2.0"})
                           </span>
                         </div>
                         <button

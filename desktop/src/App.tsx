@@ -97,7 +97,7 @@ function getInitialSettings(): AppSettings {
     language,
     autoCheckUpdates: true,
     updateRepo: "Lysander-Lee/kestrel-crossing",
-    appVersion: "0.1.1",
+    appVersion: "0.2.0",
   };
 }
 
@@ -253,8 +253,8 @@ export function App() {
           res = {
             ok: true,
             status: "up_to_date",
-            current_version: settings.appVersion || "0.1.1",
-            latest_version: settings.appVersion || "0.1.1",
+            current_version: settings.appVersion || "0.2.0",
+            latest_version: settings.appVersion || "0.2.0",
             has_update: false,
             repo,
             release_url: `https://github.com/${repo}/releases`,
@@ -270,7 +270,7 @@ export function App() {
           } else {
             showToast(
               translate(lang, "toast.upToDate", {
-                version: res.latest_version || settings.appVersion || "0.1.1",
+                version: res.latest_version || settings.appVersion || "0.2.0",
               }),
               "ok"
             );

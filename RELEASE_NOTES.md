@@ -1,3 +1,18 @@
+## v0.2.0
+
+### Highlights
+- **Built-in Open-Source Mihomo Proxy & TUN Mode (Zero-Import Desktop Experience)**:
+  - Installers now bundle the official SHA-256-verified **Mihomo (Clash.Meta)** core, `Country.mmdb`, and Windows **`wintun.dll`** out of the box—no external Clash client required.
+  - New default **Proxy** landing deck featuring active exit country flags, region/protocol/bandwidth metrics, one-click **System Proxy** & **TUN Mode** takeover pills (with isolated `198.19.0.1/30` subnet, automatic VPS management IP route exclusion, and one-click elevated relaunch), live connection diagnostics, crash-safe OS proxy restore, and native system tray support.
+- **Unified Multi-Client Routing Rules**:
+  - Visual 5-stage traffic pipeline, instant domain route simulator, inline domain-chip editing, and synchronized compilation to **Clash Meta (`.yaml`)**, **sing-box 1.14.5 (`.json`)**, and **Shadowrocket (`.conf`)** with automatic hot-reload into the built-in proxy.
+- **Per-Device Independent Credentials (VLESS / Hysteria2 / WireGuard)**:
+  - Many-to-many device-to-node binding with independent UUIDs, Hysteria2 passwords, and WireGuard peers (client-held private keys preferred), live single-device revoke isolation, and per-device subscription/QR export.
+- **Pure-Rust Encrypted Backups & Cross-Device Restore (ADR-006 / ADR-008)**:
+  - Built-in `age` (X25519 + optional passphrase) encryption, independent Ed25519 source signing, SQLite Online Backup verification, offline recovery kit export, isolated sandbox dry-run, and cross-device restore with target DPAPI/Keychain secret re-sealing.
+- **Change Plan Closure & Remote Uninstall (R3)**:
+  - Deterministic plan diffs, persisted plan cancellation, and R3 remote service uninstall directly from `NodeDrawer`.
+
 ## v0.1.1
 
 ### Fixes & Improvements
