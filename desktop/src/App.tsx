@@ -766,14 +766,40 @@ export function App() {
         return;
       }
       try {
-        await apiJson("/api/v1/proxy/delay", { method: "POST", body: { group } });
+        const res = await apiJson<{
+          tested_count?: number;
+          ok_count?: number;
+          timeout_count?: number;
+          timeout_nodes?: string[];
+        }>("/api/v1/proxy/delay", { method: "POST", body: { group } });
         await refreshProxyStatus();
-        showToast(`已完成「${group}」节点延迟测试`, "ok");
+        const tested = res.tested_count ?? 0;
+        const okCount = res.ok_count ?? 0;
+        const timeoutCount = res.timeout_count ?? 0;
+        const timeoutNodes = res.timeout_nodes ?? [];
+        if (tested > 0 && okCount === 0) {
+          const names = timeoutNodes.length ? `（${timeoutNodes.join("、")}）` : "";
+          appendLog("WARN", "proxy", `策略组「${group}」延迟测试：全部 ${tested} 个节点超时未连通${names}`);
+          showToast(`「${group}」节点延迟测试超时${names}，未能连通远端节点`, "warn");
+        } else if (timeoutCount > 0) {
+          appendLog(
+            "WARN",
+            "proxy",
+            `策略组「${group}」延迟测试完成：${okCount}/${tested} 连通，${timeoutCount} 超时（${timeoutNodes.join("、")}）`
+          );
+          showToast(`「${group}」延迟测试完成：${okCount}/${tested} 连通，${timeoutCount} 超时`, "warn");
+        } else if (tested > 0) {
+          appendLog("OK", "proxy", `策略组「${group}」延迟测试完成：${okCount}/${tested} 个节点连通`);
+          showToast(`已完成「${group}」节点延迟测试（${okCount}/${tested} 连通）`, "ok");
+        } else {
+          showToast(`已完成「${group}」节点延迟测试`, "ok");
+        }
       } catch (err) {
+        await refreshProxyStatus();
         showToast((err as Error)?.message || "节点延迟测试失败", "warn");
       }
     },
-    [apiMode, refreshProxyStatus, showToast]
+    [apiMode, appendLog, refreshProxyStatus, showToast]
   );
 
   const handleProxyRefreshConnections = useCallback(async () => {
@@ -1294,10 +1320,13 @@ export function App() {
       setProbingAll(false);
       setProbingNodes({});
       if (res.workspace) applyWorkspaceSnapshot(res.workspace);
-      const failed = (res.results || []).filter((r) => !r.ok);
+      const results = res.results || [];
+      const failed = results.filter((r) => !r.ok);
       if (failed.length > 0 || (res.failed_count ?? 0) > 0) {
         const first = failed[0] || {};
         showToast(`${first.node_id ? `${first.node_id} ` : ""}测速失败：${first.error || "代理端口未连通"}`, "warn");
+      } else if (results.length === 0) {
+        showToast(`${label}：未匹配到可测速的节点`, "warn");
       } else {
         showToast(`${label}完成`, "ok");
       }

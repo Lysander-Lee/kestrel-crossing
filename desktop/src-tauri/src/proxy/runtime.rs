@@ -11,7 +11,7 @@ use crate::workspace::{atomic_write_json, read_json_optional};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -798,12 +798,13 @@ impl ProxyRuntimeManager {
         timeout_ms: u64,
     ) -> Result<Value, String> {
         let (ctrl_addr, secret) = self.controller_creds()?;
-        let client = build_no_proxy_client(Duration::from_millis(timeout_ms + 3000))?;
+        let effective_timeout = timeout_ms.clamp(1000, 10_000);
+        let client = build_no_proxy_client(Duration::from_millis(effective_timeout + 3000))?;
         let url = format!(
             "http://{ctrl_addr}/group/{}/delay?url={}&timeout={}",
             url_encode_segment(group),
             url_encode_segment(test_url.unwrap_or("https://www.gstatic.com/generate_204")),
-            timeout_ms.clamp(1000, 10_000)
+            effective_timeout
         );
         let resp = client
             .get(&url)
@@ -811,15 +812,40 @@ impl ProxyRuntimeManager {
             .send()
             .await
             .map_err(|e| format!("调用 Mihomo 节点测速失败: {e}"))?;
-        if !resp.status().is_success() {
+        let delays: Value = if resp.status() == reqwest::StatusCode::GATEWAY_TIMEOUT {
+            // Mihomo returns 504 when every member in the group timed out;
+            // it still records delay=0 in proxy history so return a structured empty map.
+            json!({})
+        } else if !resp.status().is_success() {
             let body = resp.text().await.unwrap_or_default();
             return Err(format!("节点测速返回异常：{body}"));
-        }
-        let delays: Value = resp
-            .json()
+        } else {
+            resp.json()
+                .await
+                .map_err(|e| format!("解析节点测速结果失败: {e}"))?
+        };
+
+        let proxies_raw = match client
+            .get(format!("http://{ctrl_addr}/proxies"))
+            .header("Authorization", format!("Bearer {secret}"))
+            .send()
             .await
-            .map_err(|e| format!("解析节点测速结果失败: {e}"))?;
-        Ok(json!({ "ok": true, "group": group, "delays": delays }))
+        {
+            Ok(r) if r.status().is_success() => r.json::<Value>().await.unwrap_or(Value::Null),
+            _ => Value::Null,
+        };
+        let (tested_count, ok_count, timeout_nodes) =
+            summarize_group_delay_results(&proxies_raw, group, &delays);
+
+        Ok(json!({
+            "ok": true,
+            "group": group,
+            "delays": delays,
+            "tested_count": tested_count,
+            "ok_count": ok_count,
+            "timeout_count": timeout_nodes.len(),
+            "timeout_nodes": timeout_nodes,
+        }))
     }
 
     pub async fn connections(&self) -> Result<Value, String> {
@@ -1290,6 +1316,82 @@ async fn put_proxy_choice(
     Ok(())
 }
 
+fn is_builtin_or_group_proxy(name: &str, proxy_type: &str) -> bool {
+    matches!(
+        name,
+        "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
+    ) || matches!(
+        proxy_type,
+        "Direct"
+            | "Reject"
+            | "RejectDrop"
+            | "Pass"
+            | "Compatible"
+            | "Selector"
+            | "URLTest"
+            | "Fallback"
+            | "LoadBalance"
+    )
+}
+
+pub fn summarize_group_delay_results(
+    proxies_raw: &Value,
+    group: &str,
+    delays_raw: &Value,
+) -> (usize, usize, Vec<String>) {
+    let Some(map) = proxies_raw.get("proxies").and_then(|v| v.as_object()) else {
+        return (0, 0, Vec::new());
+    };
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![group.to_string()];
+    let mut leaf_nodes: Vec<String> = Vec::new();
+    let mut leaf_seen = BTreeSet::new();
+
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur.clone()) {
+            continue;
+        }
+        let Some(obj) = map.get(&cur) else {
+            continue;
+        };
+        let ptype = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(members) = obj.get("all").and_then(|v| v.as_array()) {
+            for mem in members.iter().filter_map(|v| v.as_str()) {
+                let mtype = map
+                    .get(mem)
+                    .and_then(|o| o.get("type"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if matches!(mtype, "Selector" | "URLTest" | "Fallback" | "LoadBalance") {
+                    stack.push(mem.to_string());
+                } else if !is_builtin_or_group_proxy(mem, mtype)
+                    && leaf_seen.insert(mem.to_string())
+                {
+                    leaf_nodes.push(mem.to_string());
+                }
+            }
+        } else if !is_builtin_or_group_proxy(&cur, ptype) && leaf_seen.insert(cur.clone()) {
+            leaf_nodes.push(cur);
+        }
+    }
+
+    let delays_obj = delays_raw.as_object();
+    let mut ok_count = 0usize;
+    let mut timeout_nodes = Vec::new();
+    for nid in &leaf_nodes {
+        let from_resp = delays_obj
+            .and_then(|m| m.get(nid))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if from_resp > 0 {
+            ok_count += 1;
+        } else {
+            timeout_nodes.push(nid.clone());
+        }
+    }
+    (leaf_nodes.len(), ok_count, timeout_nodes)
+}
+
 pub fn extract_proxy_groups(raw: &Value) -> (Vec<Value>, Option<String>) {
     let Some(map) = raw.get("proxies").and_then(|v| v.as_object()) else {
         return (Vec::new(), None);
@@ -1297,13 +1399,13 @@ pub fn extract_proxy_groups(raw: &Value) -> (Vec<Value>, Option<String>) {
 
     let mut delays_by_name: BTreeMap<String, Option<u64>> = BTreeMap::new();
     for (name, obj) in map {
+        // Keep delay == 0 (timeout recorded by Mihomo) distinct from None (untested / empty history).
         let delay = obj
             .get("history")
             .and_then(|v| v.as_array())
             .and_then(|arr| arr.last())
             .and_then(|item| item.get("delay"))
-            .and_then(|d| d.as_u64())
-            .filter(|&d| d > 0);
+            .and_then(|d| d.as_u64());
         delays_by_name.insert(name.clone(), delay);
     }
 
@@ -1547,6 +1649,58 @@ mod tests {
         assert_eq!(groups[1]["name"], "自动测速");
         assert_eq!(groups[1]["members"][0]["delay_ms"], 142);
         assert_eq!(active.as_deref(), Some("us-01"));
+    }
+
+    #[test]
+    fn test_extract_proxy_groups_preserves_timeout_zero_and_summarizes_delays() {
+        let raw = json!({
+            "proxies": {
+                "Personal VPN": {
+                    "type": "Selector",
+                    "now": "us-gcp-01",
+                    "all": ["自动测速", "us-gcp-01", "sg-02", "DIRECT"]
+                },
+                "自动测速": {
+                    "type": "URLTest",
+                    "now": "sg-02",
+                    "all": ["us-gcp-01", "sg-02"]
+                },
+                "us-gcp-01": {
+                    "type": "Vless",
+                    "history": [{"delay": 0}]
+                },
+                "sg-02": {
+                    "type": "Vless",
+                    "history": []
+                },
+                "DIRECT": {
+                    "type": "Direct",
+                    "history": [{"delay": 35}]
+                }
+            }
+        });
+        let (groups, _) = extract_proxy_groups(&raw);
+        let main_members = groups[0]["members"].as_array().unwrap();
+        let gcp = main_members.iter().find(|m| m["name"] == "us-gcp-01").unwrap();
+        let sg = main_members.iter().find(|m| m["name"] == "sg-02").unwrap();
+        assert_eq!(gcp["delay_ms"], 0, "timed-out node must preserve delay_ms=0");
+        assert!(sg["delay_ms"].is_null(), "untested node must remain delay_ms=null");
+
+        // When only DIRECT responded in Mihomo /group/Personal VPN/delay, real nodes must report timeout
+        let delays_only_direct = json!({ "DIRECT": 35 });
+        let (tested, ok, timeouts) =
+            summarize_group_delay_results(&raw, "Personal VPN", &delays_only_direct);
+        assert_eq!(tested, 2);
+        assert_eq!(ok, 0);
+        assert_eq!(timeouts, vec!["us-gcp-01".to_string(), "sg-02".to_string()]);
+
+        // Partial success
+        let delays_partial = json!({ "DIRECT": 35, "sg-02": 88 });
+        let (tested2, ok2, timeouts2) =
+            summarize_group_delay_results(&raw, "Personal VPN", &delays_partial);
+        assert_eq!(tested2, 2);
+        assert_eq!(ok2, 1);
+        assert_eq!(timeouts2, vec!["us-gcp-01".to_string()]);
     }
 
     #[test]

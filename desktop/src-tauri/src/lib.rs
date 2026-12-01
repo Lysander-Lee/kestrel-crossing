@@ -430,7 +430,11 @@ async fn handle_approve_execute(state: &AppState, plan_digest: String) -> Result
 
 async fn handle_probe_nodes(state: &AppState, body: Value) -> Result<Value, String> {
     let single_node = body.get("node_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
-    let group_filter = body.get("group").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+    let group_filter = body
+        .get("group")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all");
     let speed_test = body.get("speed_test").and_then(|v| v.as_bool()).unwrap_or(true);
 
     let store = LocalSecretStore::open_default()?;
@@ -443,12 +447,18 @@ async fn handle_probe_nodes(state: &AppState, body: Value) -> Result<Value, Stri
             if !entry.path().is_dir() {
                 continue;
             }
+            let Some(spec) = read_json_optional(&entry.path().join("spec.json")) else {
+                continue;
+            };
             if let Some(target_g) = group_filter {
-                if let Some(spec) = read_json_optional(&entry.path().join("spec.json")) {
-                    let g = spec.get("group").and_then(|v| v.as_str()).unwrap_or("未分组");
-                    if g != target_g {
-                        continue;
-                    }
+                let g = spec
+                    .get("group")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("未分组");
+                if g != target_g {
+                    continue;
                 }
             }
             list.push(entry.file_name().to_string_lossy().to_string());
@@ -654,7 +664,40 @@ async fn api_dispatch(
                 .get("timeout_ms")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(4500);
-            state.proxy.test_group_delay(group, url, timeout_ms).await
+            let res = state.proxy.test_group_delay(group, url, timeout_ms).await?;
+            let tested = res["tested_count"].as_u64().unwrap_or(0);
+            let ok_cnt = res["ok_count"].as_u64().unwrap_or(0);
+            let timeout_cnt = res["timeout_count"].as_u64().unwrap_or(0);
+            let timeout_list: Vec<&str> = res["timeout_nodes"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            if tested > 0 && ok_cnt == 0 {
+                state.append_log(
+                    "WARN",
+                    "proxy",
+                    format!(
+                        "策略组「{group}」延迟测试：全部 {tested} 个节点超时未连通（{}），请检查节点服务、云防火墙或执行隔离测速排查",
+                        timeout_list.join("、")
+                    ),
+                );
+            } else if timeout_cnt > 0 {
+                state.append_log(
+                    "WARN",
+                    "proxy",
+                    format!(
+                        "策略组「{group}」延迟测试完成：{ok_cnt}/{tested} 连通，{timeout_cnt} 超时（{}）",
+                        timeout_list.join("、")
+                    ),
+                );
+            } else if tested > 0 {
+                state.append_log(
+                    "OK",
+                    "proxy",
+                    format!("策略组「{group}」延迟测试完成：{ok_cnt}/{tested} 个节点连通"),
+                );
+            }
+            Ok(res)
         }
         ("GET", "/api/v1/proxy/connections") => state.proxy.connections().await,
         ("POST", "/api/v1/proxy/connections/close") => {

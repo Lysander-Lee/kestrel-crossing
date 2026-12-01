@@ -14,6 +14,7 @@ const VIRTUAL_NIC_KEYWORDS: &[&str] = &[
     "meta",
     "mihomo",
     "clash",
+    "kestrel",
     "wintun",
     "wireguard",
     "tailscale",
@@ -23,6 +24,9 @@ const VIRTUAL_NIC_KEYWORDS: &[&str] = &[
     "vmware",
     "virtualbox",
     "hyper-v",
+    "vethernet",
+    "docker",
+    "loopback",
     "wsl",
 ];
 
@@ -164,10 +168,12 @@ fn detect_physical_interface_uncached() -> Option<String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let ps_script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-            $routes = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction SilentlyContinue | Sort-Object RouteMetric; \
+            $routes = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction SilentlyContinue; \
             $out = foreach ($r in $routes) { \
                 $a = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue; \
-                if ($a) { [PSCustomObject]@{ Alias = $r.InterfaceAlias; NextHop = $r.NextHop; Metric = [int]$r.RouteMetric; Desc = $a.InterfaceDescription; Virtual = [bool]$a.Virtual; Status = [string]$a.Status } } \
+                $ipif = Get-NetIPInterface -InterfaceIndex $r.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue; \
+                $ifMetric = if ($ipif) { [int]$ipif.InterfaceMetric } else { 0 }; \
+                if ($a) { [PSCustomObject]@{ Alias = $r.InterfaceAlias; NextHop = $r.NextHop; Metric = ([int]$r.RouteMetric + $ifMetric); Desc = $a.InterfaceDescription; Virtual = [bool]$a.Virtual; Status = [string]$a.Status } } \
             }; \
             @($out) | ConvertTo-Json -Compress";
         let output = Command::new("powershell.exe")
@@ -316,7 +322,10 @@ pub fn build_isolated_probe_config(
             let sni = spec.get("sni").and_then(|v| v.as_str()).unwrap_or("www.apple.com");
             let r_pub = spec.get("reality_public_key").and_then(|v| v.as_str()).unwrap_or("");
             let r_sid = spec.get("reality_short_id").and_then(|v| v.as_str()).unwrap_or("");
-            let flow = spec.get("flow").and_then(|v| v.as_str()).unwrap_or("");
+            let flow = spec
+                .get("flow")
+                .and_then(|v| v.as_str())
+                .unwrap_or("xtls-rprx-vision");
             let flow_line = if flow.is_empty() {
                 String::new()
             } else {
@@ -437,12 +446,22 @@ pub fn format_probe_error(protocol: &str, endpoint: &str, mihomo_err: &str, raw_
     let combined = format!("{mihomo_err} {raw_err}").to_ascii_lowercase();
     let is_reality_auth = protocol == "vless-reality"
         && (combined.contains("reality authentication failed") || combined.contains("connect error: eof"));
-    let is_net = ["unexpected_eof_while_reading", "connection reset", "eof", "i/o timeout", "timed out", "refused"]
+    let is_timeout = [
+        "context deadline exceeded",
+        "deadline exceeded",
+        "i/o timeout",
+        "timed out",
+    ]
+    .iter()
+    .any(|k| combined.contains(k));
+    let is_net = ["unexpected_eof_while_reading", "connection reset", "eof", "refused"]
         .iter()
         .any(|k| combined.contains(k));
     if !mihomo_err.is_empty() {
         let hint = if is_reality_auth {
             "；Reality 握手校验未通过，请检查伪装域名 (SNI) 是否与节点网络环境兼容（建议改为 www.apple.com 后重新生成计划并收敛）".to_string()
+        } else if is_timeout {
+            format!("；连接 {endpoint} 超时，请确认云厂商防火墙/安全组已放行该端口、远端服务已运行、source_cidr 包含当前出口 IP，且本地网络到该节点链路未被阻断")
         } else if is_net {
             format!("；请确认云厂商防火墙已放行 {endpoint} 且远端服务已运行")
         } else {
@@ -768,5 +787,17 @@ destination: default
 default            198.18.0.1         UGScg               utun3
 ";
         assert_eq!(select_macos_physical_interface(utun_only, None), None);
+    }
+
+    #[test]
+    fn test_format_probe_error_handles_context_deadline_exceeded() {
+        let msg = format_probe_error(
+            "vless-reality",
+            "198.51.100.10:443",
+            "level=warning msg=\"[TCP] dial Personal VPN --> www.google.com:443 error: 198.51.100.10:443 connect error: context deadline exceeded\"",
+            "error sending request",
+        );
+        assert!(msg.contains("连接 198.51.100.10:443 超时"));
+        assert!(msg.contains("防火墙"));
     }
 }

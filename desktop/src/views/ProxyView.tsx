@@ -231,12 +231,12 @@ export function ProxyView({
     return key ? translate(lang, key) : raw;
   };
 
-  // Unified live delay lookup from Mihomo runtime so Hero and Cards always agree
+  // Unified live delay lookup from Mihomo runtime so Hero and Cards always agree (0 = timed out)
   const liveDelayMap = useMemo(() => {
     const map = new Map<string, number>();
     for (const grp of proxy?.groups ?? []) {
       for (const mem of grp.members) {
-        if (mem.delay_ms && mem.delay_ms > 0) {
+        if (typeof mem.delay_ms === "number" && mem.delay_ms >= 0) {
           map.set(mem.name, mem.delay_ms);
         }
       }
@@ -267,11 +267,19 @@ export function ProxyView({
   const activeLatencyMs = useMemo(() => {
     if (activeNodeRecord) {
       const live = liveDelayMap.get(activeNodeRecord.id) ?? liveDelayMap.get(activeNodeRecord.name);
-      if (live) return live;
-      if (activeNodeRecord.latencyMs) return activeNodeRecord.latencyMs;
+      if (live !== undefined) return live;
+      if (activeNodeRecord.latencyMs !== null && activeNodeRecord.latencyMs !== undefined) {
+        return activeNodeRecord.latencyMs;
+      }
     }
     return null;
   }, [activeNodeRecord, liveDelayMap]);
+
+  const activeIsTimeout = Boolean(
+    activeNodeRecord &&
+      (activeLatencyMs === 0 ||
+        (Boolean(activeNodeRecord.probeError) && (activeLatencyMs === null || activeLatencyMs <= 0)))
+  );
 
   const activeRegion = activeNodeRecord
     ? resolveRegionMeta(activeNodeRecord.region, activeNodeRecord.countryCode, lang)
@@ -556,7 +564,14 @@ export function ProxyView({
                 style={{ color: "var(--muted-foreground)" }}
               >
                 <span>127.0.0.1:{proxy?.mixed_port ?? 7897}</span>
-                {activeLatencyMs ? (
+                {activeIsTimeout ? (
+                  <>
+                    <span>·</span>
+                    <span className="font-sans font-semibold" style={{ color: "var(--danger)" }}>
+                      {translate(lang, "proxy.delay.timeout")}
+                    </span>
+                  </>
+                ) : activeLatencyMs && activeLatencyMs > 0 ? (
                   <>
                     <span>·</span>
                     <span style={{ color: delayTone(activeLatencyMs) }}>
@@ -926,7 +941,11 @@ export function ProxyView({
                             ? `${translate(lang, "proxy.card.auto")} → ${activeNodeRecord.name}`
                             : activeNodeRecord.name}
                         </span>
-                        {activeLatencyMs ? (
+                        {activeIsTimeout ? (
+                          <span className="font-sans font-semibold" style={{ color: "var(--danger)" }}>
+                            {translate(lang, "proxy.delay.timeout")}
+                          </span>
+                        ) : activeLatencyMs && activeLatencyMs > 0 ? (
                           <span className="font-mono tabular-nums" style={{ color: delayTone(activeLatencyMs) }}>
                             {activeLatencyMs}ms
                           </span>
