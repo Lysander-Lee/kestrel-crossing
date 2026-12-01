@@ -111,7 +111,7 @@ async function main() {
     fs.writeFileSync(tmpZip, archiveBuf);
     fs.rmSync(tmpExtract, { recursive: true, force: true });
     if (process.platform === "win32") {
-      execFileSync("powershell.exe", [
+      execFileSync("pwsh.exe", [
         "-NoProfile",
         "-NonInteractive",
         "-Command",
@@ -152,7 +152,7 @@ async function main() {
     fs.writeFileSync(tmpWtZip, wtBuf);
     fs.rmSync(tmpWtDir, { recursive: true, force: true });
     if (process.platform === "win32") {
-      execFileSync("powershell.exe", [
+      execFileSync("pwsh.exe", [
         "-NoProfile",
         "-NonInteractive",
         "-Command",
