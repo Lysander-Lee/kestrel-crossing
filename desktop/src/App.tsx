@@ -2520,6 +2520,10 @@ export function App() {
               gateBlocked={gateBlocked}
               lang={lang}
               onClose={() => setSelectedNodeId(null)}
+              onEdit={(id) => {
+                setEditingNodeId(id);
+                setNodeModalOpen(true);
+              }}
               onObserve={(id) => void handleObserveNode(id)}
               onProbe={handleProbeSingle}
               onOpenLogs={(id) => {
@@ -2530,6 +2534,7 @@ export function App() {
               onDelete={(id) => void handleDeleteNode(id)}
               onCreatePlan={(id) => void handleCreatePlanForNode(id, "install")}
               onUninstallPlan={(id) => void handleCreatePlanForNode(id, "uninstall")}
+              onToast={showToast}
             />
           </div>
 

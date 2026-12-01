@@ -181,6 +181,8 @@ export function formatRelativeTimeLabel(raw: string | undefined, lang: Locale): 
   if (!s) return "--";
   if (lang !== "en-US") return s;
   if (s === "刚刚") return translate(lang, "common.justNow");
+  if (s === "刚刚收敛") return "Just converged";
+  if (s === "待下线确认") return "Awaiting teardown";
   if (s === "未测速") return translate(lang, "common.notProbed");
   if (s === "尚未观测") return translate(lang, "common.notObserved");
   if (s === "已吊销") return translate(lang, "devices.revoked");
@@ -193,6 +195,43 @@ export function formatRelativeTimeLabel(raw: string | undefined, lang: Locale): 
   if (hr) return `${hr[1]}h ago`;
   if (s.startsWith("昨日 ")) return `Yesterday ${s.slice(3)}`;
   return s;
+}
+
+export function formatObservedTime(
+  raw: string | undefined,
+  lang: Locale
+): { label: string; title?: string } {
+  const s = (raw || "").trim();
+  if (!s) return { label: "--" };
+  if (/^\d{10,13}$/.test(s)) {
+    const ms = s.length >= 13 ? Number(s) : Number(s) * 1000;
+    const d = new Date(ms);
+    if (!Number.isNaN(d.getTime())) {
+      const pad = (n: number) => String(n).padStart(2, "0");
+      const yyyy = d.getFullYear();
+      const mm = pad(d.getMonth() + 1);
+      const dd = pad(d.getDate());
+      const hh = pad(d.getHours());
+      const mi = pad(d.getMinutes());
+      const ss = pad(d.getSeconds());
+      const title = `${yyyy}-${mm}-${dd} ${hh}:${mi}:${ss}`;
+      const diffSec = Math.floor((Date.now() - ms) / 1000);
+      let label: string;
+      if (diffSec >= 0 && diffSec < 60) {
+        label = translate(lang, "common.justNow");
+      } else if (diffSec >= 60 && diffSec < 3600) {
+        const mins = Math.floor(diffSec / 60);
+        label = lang === "en-US" ? `${mins}m ago` : `${mins} 分钟前`;
+      } else if (diffSec >= 3600 && diffSec < 86400) {
+        const hrs = Math.floor(diffSec / 3600);
+        label = lang === "en-US" ? `${hrs}h ago` : `${hrs} 小时前`;
+      } else {
+        label = `${mm}-${dd} ${hh}:${mi}`;
+      }
+      return { label, title };
+    }
+  }
+  return { label: formatRelativeTimeLabel(s, lang) };
 }
 
 export function getNodeGroups(nodes: NodeItem[]): Array<{ name: string; count: number }> {
