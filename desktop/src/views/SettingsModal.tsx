@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { BrandMark } from "../components/BrandMark";
+import { PillSelect } from "../components/PillSelect";
 import { Locale, translate } from "../i18n";
 import { formatBytes } from "../lib/region";
 import {
@@ -549,19 +550,21 @@ export function SettingsModal({
                         <label className="block mb-1 font-medium" style={{ color: "var(--muted-foreground)" }}>
                           {translate(lang, "settings.network.clashMode")}
                         </label>
-                        <select
+                        <PillSelect
                           value={clashMode}
-                          onChange={(e) => {
-                            const val = e.target.value;
+                          options={[
+                            { value: "url-test", label: translate(lang, "settings.network.clashUrlTest") },
+                            { value: "select", label: translate(lang, "settings.network.clashSelect") },
+                            { value: "fallback", label: translate(lang, "settings.network.clashFallback") },
+                          ]}
+                          openUpward
+                          minWidth="100%"
+                          ariaLabel={translate(lang, "settings.network.clashMode")}
+                          onChange={(val) => {
                             setClashMode(val);
                             commitNetworkFields({ clashMode: val });
                           }}
-                          className="field-input appearance-none"
-                        >
-                          <option value="url-test">{translate(lang, "settings.network.clashUrlTest")}</option>
-                          <option value="select">{translate(lang, "settings.network.clashSelect")}</option>
-                          <option value="fallback">{translate(lang, "settings.network.clashFallback")}</option>
-                        </select>
+                        />
                       </div>
                     </div>
                   </div>

@@ -4,7 +4,6 @@ import {
   ArrowUp,
   Ban,
   Bot,
-  Check,
   CheckCircle2,
   ChevronDown,
   Code2,
@@ -17,7 +16,6 @@ import {
   Loader2,
   Plus,
   RefreshCw,
-  Save,
   Search,
   ShieldCheck,
   Terminal,
@@ -26,8 +24,9 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { PillSelect } from "../components/PillSelect";
 import { Locale, translate } from "../i18n";
-import { getNodeGroups } from "../lib/region";
+import { formatGroupLabel, getNodeGroups } from "../lib/region";
 import {
   CustomRuleEntry,
   NodeItem,
@@ -166,7 +165,20 @@ function matchDomainSuffix(host: string, suffix: string): boolean {
   return h === s || h.endsWith(`.${s}`);
 }
 
-function simulateRoute(rawInput: string, cfg: RoutingConfig): RouteSimulation | null {
+const SERVICE_GROUP_I18N_KEYS: Record<string, string> = {
+  ai: "routing.service.ai",
+  streaming: "routing.service.streaming",
+  dev: "routing.service.dev",
+  ads: "routing.service.ads",
+  "cn-direct": "routing.service.cn-direct",
+};
+
+function getServiceGroupLabel(sg: { id: string; name: string }, lang: Locale): string {
+  const key = SERVICE_GROUP_I18N_KEYS[sg.id];
+  return key ? translate(lang, key) : sg.name;
+}
+
+function simulateRoute(rawInput: string, cfg: RoutingConfig, lang: Locale): RouteSimulation | null {
   const cleaned = rawInput
     .trim()
     .toLowerCase()
@@ -190,7 +202,7 @@ function simulateRoute(rawInput: string, cfg: RoutingConfig): RouteSimulation | 
     if (hit) {
       return {
         stage: "custom",
-        stageLabel: "自定义高优规则",
+        stageLabel: lang === "en-US" ? "Custom Rule" : "自定义高优规则",
         matchedRule: `${r.ruleType}, ${r.value}`,
         target: r.target,
         kind: classifyTarget(r.target),
@@ -201,8 +213,12 @@ function simulateRoute(rawInput: string, cfg: RoutingConfig): RouteSimulation | 
   if (cfg.bypassLan && (isPrivateIpv4(cleaned) || cleaned === "localhost" || cleaned.endsWith(".local"))) {
     return {
       stage: "lan",
-      stageLabel: "局域网直连",
-      matchedRule: isPrivateIpv4(cleaned) ? "私有 IPv4 网段" : "*.local / localhost",
+      stageLabel: lang === "en-US" ? "LAN Direct" : "局域网直连",
+      matchedRule: isPrivateIpv4(cleaned)
+        ? lang === "en-US"
+          ? "Private IPv4"
+          : "私有 IPv4 网段"
+        : "*.local / localhost",
       target: "DIRECT",
       kind: "direct",
     };
@@ -213,10 +229,11 @@ function simulateRoute(rawInput: string, cfg: RoutingConfig): RouteSimulation | 
     const matchedDomain = sg.domains.find((d) => matchDomainSuffix(cleaned, d));
     const matchedKw = !matchedDomain ? sg.keywords.find((kw) => cleaned.includes(kw.toLowerCase())) : undefined;
     if (matchedDomain || matchedKw) {
+      const sgLabel = getServiceGroupLabel(sg, lang);
       return {
         stage: "service",
-        stageLabel: `场景组 · ${sg.name}`,
-        matchedRule: matchedDomain ? `*.${matchedDomain}` : `关键词 ${matchedKw}`,
+        stageLabel: lang === "en-US" ? `Service · ${sgLabel}` : `场景组 · ${sgLabel}`,
+        matchedRule: matchedDomain ? `*.${matchedDomain}` : `${lang === "en-US" ? "Keyword" : "关键词"} ${matchedKw}`,
         target: sg.target,
         kind: classifyTarget(sg.target),
       };
@@ -226,7 +243,7 @@ function simulateRoute(rawInput: string, cfg: RoutingConfig): RouteSimulation | 
   if (cfg.bypassCn && matchDomainSuffix(cleaned, "cn")) {
     return {
       stage: "cn",
-      stageLabel: "大陆直连",
+      stageLabel: lang === "en-US" ? "Geo Direct" : "地区直连",
       matchedRule: "*.cn / GEOIP CN",
       target: "DIRECT",
       kind: "direct",
@@ -235,7 +252,7 @@ function simulateRoute(rawInput: string, cfg: RoutingConfig): RouteSimulation | 
 
   return {
     stage: "final",
-    stageLabel: "默认兜底",
+    stageLabel: lang === "en-US" ? "Fallback" : "默认兜底",
     matchedRule: `MATCH`,
     target: cfg.finalAction,
     kind: classifyTarget(cfg.finalAction),
@@ -259,119 +276,6 @@ function serviceIcon(id: string) {
   }
 }
 
-function kindDotColor(target: string): string {
-  const k = classifyTarget(target);
-  if (k === "direct") return "var(--ok)";
-  if (k === "reject") return "var(--danger)";
-  return "var(--accent)";
-}
-
-interface PillSelectProps {
-  value: string;
-  options: Array<{ value: string; label: string }>;
-  disabled?: boolean;
-  showDot?: boolean;
-  alignRight?: boolean;
-  minWidth?: string;
-  onChange: (val: string) => void;
-}
-
-function PillSelect({
-  value,
-  options,
-  disabled,
-  showDot = false,
-  alignRight = true,
-  minWidth = "144px",
-  onChange,
-}: PillSelectProps) {
-  const [open, setOpen] = useState(false);
-  const wrapRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const onDoc = (e: MouseEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("mousedown", onDoc);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDoc);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
-
-  const currentLabel = options.find((o) => o.value === value)?.label || value;
-
-  return (
-    <div ref={wrapRef} className="relative" style={{ minWidth }}>
-      <button
-        type="button"
-        disabled={disabled}
-        onClick={() => setOpen((v) => !v)}
-        className="w-full h-8 px-2.5 rounded-lg border text-[12px] font-medium inline-flex items-center justify-between gap-2 btn-spring disabled:opacity-40 disabled:cursor-not-allowed"
-        style={{
-          background: "var(--card)",
-          borderColor: open ? "var(--accent)" : "var(--border-strong)",
-          color: "var(--foreground)",
-        }}
-      >
-        <span className="inline-flex items-center gap-1.5 min-w-0">
-          {showDot ? (
-            <span
-              className="w-1.5 h-1.5 rounded-full shrink-0"
-              style={{ background: kindDotColor(value) }}
-            />
-          ) : null}
-          <span className="truncate">{currentLabel}</span>
-        </span>
-        <ChevronDown
-          className="w-3.5 h-3.5 shrink-0 transition-transform"
-          style={{
-            color: "var(--muted-foreground)",
-            transform: open ? "rotate(180deg)" : "none",
-          }}
-        />
-      </button>
-
-      {open && !disabled ? (
-        <div
-          className={`absolute ${alignRight ? "right-0" : "left-0"} top-[calc(100%+6px)] min-w-full w-[196px] rounded-xl sheet-glass p-1.5 z-50 sheet-enter max-h-[220px] overflow-y-auto space-y-0.5`}
-        >
-          {options.map((o) => {
-            const selected = o.value === value;
-            return (
-              <button
-                key={o.value}
-                type="button"
-                onClick={() => {
-                  onChange(o.value);
-                  setOpen(false);
-                }}
-                className="dropdown-option btn-spring"
-              >
-                <span className="inline-flex items-center gap-2 min-w-0">
-                  {showDot ? (
-                    <span
-                      className="w-1.5 h-1.5 rounded-full shrink-0"
-                      style={{ background: kindDotColor(o.value) }}
-                    />
-                  ) : null}
-                  <span className="truncate">{o.label}</span>
-                </span>
-                {selected ? <Check className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent)" }} /> : null}
-              </button>
-            );
-          })}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
 export function RoutingView({
   routing,
   nodes,
@@ -382,8 +286,14 @@ export function RoutingView({
   onToast,
 }: RoutingViewProps) {
   const [draft, setDraft] = useState<RoutingConfig>(routing);
-  const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+
+  const saveTimerRef = useRef<number | null>(null);
+  const latestDraftRef = useRef<RoutingConfig>(routing);
+  const pendingSaveRef = useRef(false);
+  const saveSeqRef = useRef(0);
+  const onSaveRoutingRef = useRef(onSaveRouting);
+  onSaveRoutingRef.current = onSaveRouting;
 
   const [testInput, setTestInput] = useState("claude.ai");
   const [activeTab, setActiveTab] = useState<"scenes" | "custom">("scenes");
@@ -402,9 +312,34 @@ export function RoutingView({
   const [preview, setPreview] = useState<RoutingPreviewResult | null>(null);
 
   useEffect(() => {
-    setDraft(routing);
-    setDirty(false);
+    latestDraftRef.current = draft;
+  }, [draft]);
+
+  useEffect(() => {
+    if (!pendingSaveRef.current) {
+      setDraft(routing);
+      latestDraftRef.current = routing;
+    }
   }, [routing]);
+
+  useEffect(() => {
+    return () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+        void onSaveRoutingRef.current(latestDraftRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!previewOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setPreviewOpen(false);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [previewOpen]);
 
   const groups = useMemo(() => getNodeGroups(nodes), [nodes]);
   const targetOptions = useMemo(() => {
@@ -415,7 +350,10 @@ export function RoutingView({
       { value: "REJECT", label: translate(lang, "routing.target.reject") },
     ];
     for (const g of groups) {
-      opts.push({ value: `group:${g.name}`, label: `${translate(lang, "routing.target.groupPrefix")}${g.name}` });
+      opts.push({
+        value: `group:${g.name}`,
+        label: `${translate(lang, "routing.target.groupPrefix")}${formatGroupLabel(g.name, lang)}`,
+      });
     }
     for (const n of nodes) {
       opts.push({ value: `node:${n.id}`, label: `${translate(lang, "routing.target.nodePrefix")}${n.name}` });
@@ -426,7 +364,7 @@ export function RoutingView({
   const formatTargetLabel = (val: string) =>
     targetOptions.find((o) => o.value === val)?.label || val;
 
-  const sim = useMemo(() => simulateRoute(testInput, draft), [testInput, draft]);
+  const sim = useMemo(() => simulateRoute(testInput, draft, lang), [testInput, draft, lang]);
 
   const flowStats = useMemo(() => {
     const enabledServices = draft.serviceGroups.filter((g) => g.enabled);
@@ -451,16 +389,42 @@ export function RoutingView({
     };
   }, [draft]);
 
+  const scheduleSave = (next: RoutingConfig) => {
+    latestDraftRef.current = next;
+    pendingSaveRef.current = true;
+    const seq = ++saveSeqRef.current;
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+    }
+    saveTimerRef.current = window.setTimeout(async () => {
+      saveTimerRef.current = null;
+      setSaving(true);
+      try {
+        await onSaveRoutingRef.current(latestDraftRef.current);
+      } finally {
+        if (seq === saveSeqRef.current) {
+          pendingSaveRef.current = false;
+          setSaving(false);
+        }
+      }
+    }, 300);
+  };
+
   const mutateDraft = (updater: (prev: RoutingConfig) => RoutingConfig) => {
-    setDraft((prev) => updater(prev));
-    setDirty(true);
+    const next = updater(latestDraftRef.current);
+    setDraft(next);
+    scheduleSave(next);
   };
 
   const applyPreset = (presetKey: string) => {
+    if (presetKey === "custom") {
+      mutateDraft((prev) => ({ ...prev, preset: "custom" }));
+      return;
+    }
     const base = createDefaultRoutingConfig(presetKey);
-    base.customRules = draft.customRules;
+    base.customRules = latestDraftRef.current.customRules;
     setDraft(base);
-    setDirty(true);
+    scheduleSave(base);
   };
 
   const handleAddGroupDomain = (groupId: string) => {
@@ -564,16 +528,6 @@ export function RoutingView({
     });
   };
 
-  const handleSave = async () => {
-    setSaving(true);
-    try {
-      await onSaveRouting(draft);
-      setDirty(false);
-    } finally {
-      setSaving(false);
-    }
-  };
-
   const openAndRefreshPreview = async () => {
     setPreviewOpen(true);
     setPreviewBusy(true);
@@ -624,7 +578,7 @@ export function RoutingView({
     {
       key: "custom",
       step: "01",
-      title: lang === "en-US" ? "Custom Rules" : "自定义优先",
+      title: lang === "en-US" ? "Custom" : "自定义优先",
       count: `${flowStats.enabledCustom}`,
       active: flowStats.enabledCustom > 0,
     },
@@ -638,14 +592,14 @@ export function RoutingView({
     {
       key: "service",
       step: "03",
-      title: lang === "en-US" ? "Service Groups" : "场景分流",
+      title: lang === "en-US" ? "Services" : "场景分流",
       count: `${flowStats.enabledServices}`,
       active: flowStats.enabledServices > 0,
     },
     {
       key: "cn",
       step: "04",
-      title: lang === "en-US" ? "Mainland CN" : "大陆直连",
+      title: lang === "en-US" ? "Geo Direct" : "地区直连",
       count: draft.bypassCn ? "ON" : "OFF",
       active: draft.bypassCn,
     },
@@ -657,6 +611,8 @@ export function RoutingView({
       active: true,
     },
   ];
+
+  const ruleUnit = (n: number) => (lang === "en-US" ? (n === 1 ? "rule" : "rules") : "条");
 
   const outboundBuckets: Array<{
     kind: OutboundKind;
@@ -670,9 +626,9 @@ export function RoutingView({
       subtitle:
         draft.finalAction === "Personal VPN"
           ? lang === "en-US"
-            ? `${flowStats.proxyCount} rules + default`
+            ? `${flowStats.proxyCount} ${ruleUnit(flowStats.proxyCount)} + default`
             : `${flowStats.proxyCount} 组规则 + 兜底`
-          : `${flowStats.proxyCount} ${lang === "en-US" ? "rules" : "条命中"}`,
+          : `${flowStats.proxyCount} ${lang === "en-US" ? ruleUnit(flowStats.proxyCount) : "条命中"}`,
       badge: "VPN",
     },
     {
@@ -681,15 +637,15 @@ export function RoutingView({
       subtitle:
         draft.finalAction === "DIRECT"
           ? lang === "en-US"
-            ? `${flowStats.directCount} rules + default`
+            ? `${flowStats.directCount} ${ruleUnit(flowStats.directCount)} + default`
             : `${flowStats.directCount} 组规则 + 兜底`
-          : `${flowStats.directCount} ${lang === "en-US" ? "rules" : "项直连"}`,
+          : `${flowStats.directCount} ${lang === "en-US" ? ruleUnit(flowStats.directCount) : "项直连"}`,
       badge: "DIRECT",
     },
     {
       kind: "reject",
       title: lang === "en-US" ? "Block / Reject" : "广告拦截",
-      subtitle: `${flowStats.rejectCount} ${lang === "en-US" ? "rules" : "项拦截"}`,
+      subtitle: `${flowStats.rejectCount} ${lang === "en-US" ? ruleUnit(flowStats.rejectCount) : "项拦截"}`,
       badge: "REJECT",
     },
   ];
@@ -718,7 +674,22 @@ export function RoutingView({
           ))}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2.5">
+          <span
+            className="text-[11.5px] inline-flex items-center gap-1.5"
+            style={{ color: saving ? "var(--accent)" : "var(--muted-foreground)" }}
+          >
+            {saving ? <Loader2 className="w-3 h-3 spin-slow" /> : null}
+            <span>
+              {saving
+                ? lang === "en-US"
+                  ? "Syncing..."
+                  : "同步中..."
+                : lang === "en-US"
+                  ? "Auto-saved"
+                  : "自动生效"}
+            </span>
+          </span>
           <button
             type="button"
             onClick={() => void openAndRefreshPreview()}
@@ -727,16 +698,6 @@ export function RoutingView({
           >
             <Code2 className="w-3.5 h-3.5" />
             <span>{lang === "en-US" ? "Export & Preview" : "三端预览 / 导出"}</span>
-          </button>
-          <button
-            type="button"
-            disabled={saving}
-            onClick={() => void handleSave()}
-            className="btn-spring px-4 h-8 rounded-full text-[12px] font-semibold text-white inline-flex items-center gap-1.5 disabled:opacity-45"
-            style={{ background: "var(--accent)" }}
-          >
-            {saving ? <Loader2 className="w-3.5 h-3.5 spin-slow" /> : <Save className="w-3.5 h-3.5" />}
-            <span>{dirty ? translate(lang, "routing.saveDirty") : translate(lang, "common.save")}</span>
           </button>
         </div>
       </div>
@@ -1000,6 +961,7 @@ export function RoutingView({
             const k = classifyTarget(sg.target);
             const expanded = expandedGroupId === sg.id;
             const previewDomains = sg.domains.slice(0, 4).join(" · ");
+            const sgLabel = getServiceGroupLabel(sg, lang);
             return (
               <div key={sg.id} className="transition-colors" style={{ opacity: sg.enabled ? 1 : 0.62 }}>
                 <div className="px-4 py-2.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 row-hover">
@@ -1023,7 +985,7 @@ export function RoutingView({
                     </span>
                     <div className="min-w-0 flex-1">
                       <div className="text-[13px] font-semibold flex items-center gap-2">
-                        <span>{sg.name}</span>
+                        <span>{sgLabel}</span>
                         <span
                           className="inline-flex items-center gap-1 text-[10.5px] font-medium tabular-nums px-1.5 py-0.5 rounded-full"
                           style={{
@@ -1067,16 +1029,21 @@ export function RoutingView({
                     <button
                       type="button"
                       role="switch"
+                      aria-label={getServiceGroupLabel(sg, lang)}
                       aria-checked={sg.enabled}
-                      onClick={() =>
+                      onClick={() => {
+                        const enabling = !sg.enabled;
                         mutateDraft((prev) => ({
                           ...prev,
                           preset: "custom",
                           serviceGroups: prev.serviceGroups.map((item) =>
-                            item.id === sg.id ? { ...item, enabled: !item.enabled } : item
+                            item.id === sg.id ? { ...item, enabled: enabling } : item
                           ),
-                        }))
-                      }
+                        }));
+                        if (enabling && sg.domains[0]) {
+                          setTestInput(sg.domains[0]);
+                        }
+                      }}
                       className={`toggle-switch ${sg.enabled ? "on" : ""}`}
                     >
                       <span className="toggle-switch-knob" />
@@ -1201,8 +1168,8 @@ export function RoutingView({
               </button>
             </div>
 
-            <div className="grid grid-cols-12 gap-2 text-[12px] items-center">
-              <div className="col-span-12 sm:col-span-3">
+            <div className="grid grid-cols-1 md:grid-cols-[152px_1fr_156px_auto] gap-2 text-[12px] items-center">
+              <div>
                 <PillSelect
                   value={newRuleType}
                   options={RULE_TYPES.map((t) => ({ value: t, label: t }))}
@@ -1219,9 +1186,9 @@ export function RoutingView({
                   if (e.key === "Enter") handleAddRule();
                 }}
                 placeholder="example.com / 10.20.0.0/16 / CN"
-                className="col-span-12 sm:col-span-4 field-input mono h-8"
+                className="field-input mono h-8"
               />
-              <div className="col-span-8 sm:col-span-3">
+              <div>
                 <PillSelect
                   value={newRuleTarget}
                   options={targetOptions}
@@ -1233,7 +1200,7 @@ export function RoutingView({
               <button
                 type="button"
                 onClick={handleAddRule}
-                className="col-span-4 sm:col-span-2 h-8 btn-spring rounded-lg text-[12px] font-semibold text-white inline-flex items-center justify-center gap-1"
+                className="h-8 px-4 btn-spring rounded-lg text-[12px] font-semibold text-white inline-flex items-center justify-center gap-1 shrink-0"
                 style={{ background: "var(--accent)" }}
               >
                 <Plus className="w-3.5 h-3.5" />
@@ -1356,6 +1323,8 @@ export function RoutingView({
                           customRules: prev.customRules.filter((item) => item.id !== r.id),
                         }))
                       }
+                      title={lang === "en-US" ? "Delete rule" : "删除规则"}
+                      aria-label={lang === "en-US" ? `Delete rule ${r.value}` : `删除规则 ${r.value}`}
                       className="icon-btn-sm"
                       style={{ color: "var(--danger)" }}
                     >
@@ -1377,7 +1346,12 @@ export function RoutingView({
           }}
           className="modal-mask absolute inset-0 z-40 flex items-center justify-center p-4"
         >
-          <div className="sheet-glass w-full max-w-[760px] rounded-2xl overflow-hidden sheet-enter flex flex-col max-h-[82vh]">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={lang === "en-US" ? "Compiled Config Preview" : "三端配置预览"}
+            className="sheet-glass w-full max-w-[760px] rounded-2xl overflow-hidden sheet-enter flex flex-col max-h-[82vh]"
+          >
             <div
               className="px-5 py-3.5 border-b flex flex-wrap items-center justify-between gap-3 shrink-0"
               style={{ borderColor: "var(--border)" }}
@@ -1435,6 +1409,8 @@ export function RoutingView({
                 <button
                   type="button"
                   onClick={() => setPreviewOpen(false)}
+                  title={translate(lang, "common.close")}
+                  aria-label={translate(lang, "common.close")}
                   className="icon-btn-sm rounded-full btn-spring ml-1"
                 >
                   <X className="w-3.5 h-3.5" />

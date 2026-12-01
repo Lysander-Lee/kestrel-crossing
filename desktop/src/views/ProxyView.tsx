@@ -25,7 +25,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import { FlagIcon } from "../components/RegionBadge";
 import { Locale, translate } from "../i18n";
-import { getProtocolMeta, resolveRegionMeta } from "../lib/region";
+import { formatGroupLabel, getNodeGroups, getProtocolMeta, resolveRegionMeta } from "../lib/region";
 import {
   DeviceItem,
   NodeItem,
@@ -115,6 +115,9 @@ export function ProxyView({
   onOpenProxySettings,
 }: ProxyViewProps) {
   const [subTab, setSubTab] = useState<ProxySubTab>("outbounds");
+  const [expandedGroup, setExpandedGroup] = useState<string | null>("Personal VPN");
+  const [groupFilter, setGroupFilter] = useState<string>("all");
+  const [nodeQuery, setNodeQuery] = useState("");
   const [testingGroup, setTestingGroup] = useState<string | null>(null);
   const [connFilter, setConnFilter] = useState("");
   const [identityMenuOpen, setIdentityMenuOpen] = useState(false);
@@ -171,6 +174,38 @@ export function ProxyView({
     [proxy?.groups]
   );
 
+  const nodeGroups = useMemo(() => getNodeGroups(nodes), [nodes]);
+  const activeGroupFilter =
+    groupFilter !== "all" && !nodeGroups.some((g) => g.name === groupFilter) ? "all" : groupFilter;
+  const toggleGroupExpand = (groupName: string) => {
+    setExpandedGroup((prev) => (prev === groupName ? null : groupName));
+    setGroupFilter("all");
+    setNodeQuery("");
+  };
+
+  const filterNodesForDisplay = (nodeList: NodeItem[]) => {
+    const q = nodeQuery.trim().toLowerCase();
+    return nodeList.filter((n) => {
+      const grp = (n.group || "").trim() || "未分组";
+      if (activeGroupFilter !== "all" && grp !== activeGroupFilter) return false;
+      if (!q) return true;
+      const regLabel = resolveRegionMeta(n.region, n.countryCode, lang).label.toLowerCase();
+      return (
+        n.name.toLowerCase().includes(q) ||
+        n.region.toLowerCase().includes(q) ||
+        regLabel.includes(q) ||
+        n.protocol.toLowerCase().includes(q) ||
+        grp.toLowerCase().includes(q) ||
+        n.ip.toLowerCase().includes(q)
+      );
+    });
+  };
+
+  const visibleNodes = useMemo(
+    () => filterNodesForDisplay(nodes),
+    [nodes, activeGroupFilter, nodeQuery, lang]
+  );
+
   // Only show extra user-selectable scenario/service groups (hide internal "自动测速" / "分组 ·" duplicates)
   const extraGroups = useMemo(
     () =>
@@ -183,6 +218,18 @@ export function ProxyView({
       ),
     [proxy?.groups]
   );
+
+  const scenarioDisplayName = (raw: string): string => {
+    const map: Record<string, string> = {
+      "AI 服务": "routing.service.ai",
+      流媒体: "routing.service.streaming",
+      开发者服务: "routing.service.dev",
+      广告与追踪拦截: "routing.service.ads",
+      国内高频直连: "routing.service.cn-direct",
+    };
+    const key = map[raw];
+    return key ? translate(lang, key) : raw;
+  };
 
   // Unified live delay lookup from Mihomo runtime so Hero and Cards always agree
   const liveDelayMap = useMemo(() => {
@@ -278,9 +325,12 @@ export function ProxyView({
     const { key, name, selected, selectable, delayMs, node, onClick } = opts;
     const reg = node ? resolveRegionMeta(node.region, node.countryCode, lang) : null;
     const proto = node ? getProtocolMeta(node.protocol) : null;
-    const effectiveDelay = delayMs ?? node?.latencyMs ?? null;
+    const effectiveDelay = delayMs !== null ? delayMs : (node?.latencyMs ?? null);
     const isDirect = name === "DIRECT";
+    const isMain = name === "Personal VPN";
     const isAuto = name === "自动测速" || name.startsWith("分组 ·");
+    const isTimeout =
+      Boolean(node) && (effectiveDelay === 0 || (Boolean(node?.probeError) && (effectiveDelay === null || effectiveDelay <= 0)));
 
     return (
       <button
@@ -299,7 +349,7 @@ export function ProxyView({
             {reg ? (
               <FlagIcon code={reg.code} />
             ) : isDirect ? (
-              <ArrowRightLeft className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--muted-foreground)" }} />
+              <ArrowRightLeft className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--ok)" }} />
             ) : isAuto ? (
               <Zap className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent)" }} />
             ) : (
@@ -309,7 +359,13 @@ export function ProxyView({
               className="text-[12.5px] font-semibold truncate"
               style={{ color: selected ? "var(--accent)" : "var(--foreground)" }}
             >
-              {node?.name || name}
+              {isAuto
+                ? translate(lang, "proxy.card.auto")
+                : isMain
+                  ? translate(lang, "proxy.group.main")
+                  : isDirect
+                    ? translate(lang, "proxy.card.direct")
+                    : node?.name || name}
             </span>
           </div>
           {selected ? (
@@ -323,10 +379,20 @@ export function ProxyView({
               {reg
                 ? reg.label
                 : isDirect
-                  ? translate(lang, "proxy.card.direct")
-                  : isAuto
-                    ? translate(lang, "proxy.card.auto")
-                    : "Proxy"}
+                  ? lang === "en-US"
+                    ? "Bypass proxy"
+                    : "不经代理直连"
+                  : isMain
+                    ? activeNodeRecord
+                      ? lang === "en-US"
+                        ? `Follows ${activeNodeRecord.name}`
+                        : `跟随 ${activeNodeRecord.name}`
+                      : translate(lang, "proxy.group.main")
+                    : isAuto
+                      ? lang === "en-US"
+                        ? "Lowest latency"
+                        : "最低延迟优先"
+                      : "Proxy"}
             </span>
             {proto ? (
               <span
@@ -344,12 +410,89 @@ export function ProxyView({
                 {node.bandwidthMbps.toFixed(1)}M
               </span>
             ) : null}
-            <span style={{ color: delayTone(effectiveDelay) }}>
-              {effectiveDelay ? `${effectiveDelay}ms` : "—"}
-            </span>
+            {node ? (
+              isTimeout ? (
+                <span className="font-sans font-semibold" style={{ color: "var(--danger)" }}>
+                  {translate(lang, "proxy.delay.timeout")}
+                </span>
+              ) : effectiveDelay && effectiveDelay > 0 ? (
+                <span style={{ color: delayTone(effectiveDelay) }}>{effectiveDelay}ms</span>
+              ) : (
+                <span style={{ color: "var(--tertiary-foreground)" }}>—</span>
+              )
+            ) : null}
           </div>
         </div>
       </button>
+    );
+  };
+
+  const renderFilterBar = (
+    totalCount: number,
+    groupList: Array<{ name: string; count: number }>,
+    showSearchInput: boolean
+  ) => {
+    if (groupList.length <= 1 && !showSearchInput) return null;
+    return (
+      <div
+        className="px-4 py-2 border-b flex flex-wrap items-center justify-between gap-2"
+        style={{ borderColor: "var(--border)", background: "var(--surface-subtle)" }}
+      >
+        <div className="flex flex-wrap items-center gap-1.5">
+          {groupList.length > 1 ? (
+            <>
+              <button
+                type="button"
+                onClick={() => setGroupFilter("all")}
+                className="btn-spring px-2.5 py-0.5 rounded-full text-[11px] font-medium border inline-flex items-center gap-1"
+                style={{
+                  background: activeGroupFilter === "all" ? "var(--foreground)" : "var(--card)",
+                  color: activeGroupFilter === "all" ? "var(--background)" : "var(--body-foreground)",
+                  borderColor: activeGroupFilter === "all" ? "var(--foreground)" : "var(--border)",
+                }}
+              >
+                <span>{translate(lang, "nodes.filterAll")}</span>
+                <span className="tabular-nums text-[10px] opacity-75">{totalCount}</span>
+              </button>
+              {groupList.map((g) => {
+                const active = activeGroupFilter === g.name;
+                return (
+                  <button
+                    key={g.name}
+                    type="button"
+                    onClick={() => setGroupFilter(g.name)}
+                    className="btn-spring px-2.5 py-0.5 rounded-full text-[11px] font-medium border inline-flex items-center gap-1"
+                    style={{
+                      background: active ? "var(--foreground)" : "var(--card)",
+                      color: active ? "var(--background)" : "var(--body-foreground)",
+                      borderColor: active ? "var(--foreground)" : "var(--border)",
+                    }}
+                  >
+                    <span>{formatGroupLabel(g.name, lang)}</span>
+                    <span className="tabular-nums text-[10px] opacity-75">{g.count}</span>
+                  </button>
+                );
+              })}
+            </>
+          ) : null}
+        </div>
+
+        {showSearchInput ? (
+          <div className="relative w-[190px] ml-auto">
+            <Search
+              className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+              style={{ color: "var(--tertiary-foreground)" }}
+            />
+            <input
+              type="search"
+              value={nodeQuery}
+              onChange={(e) => setNodeQuery(e.target.value)}
+              placeholder={translate(lang, "nodes.searchPlaceholder")}
+              className="field-input pl-8 !py-1 text-[11.5px]"
+            />
+          </div>
+        ) : null}
+      </div>
     );
   };
 
@@ -457,16 +600,16 @@ export function ProxyView({
                 type="button"
                 disabled={activeNodeProbing || probingAll}
                 onClick={() => onProbeNode(activeNodeRecord.id, true)}
-                className="btn-spring h-8 px-2.5 rounded-lg border text-[12px] font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
-                style={{ background: "var(--card)", borderColor: "var(--border)", color: "var(--foreground)" }}
+                className="icon-btn btn-spring disabled:opacity-50"
+                style={{ color: "var(--accent)" }}
                 title={translate(lang, "proxy.action.speedTestTitle")}
+                aria-label={translate(lang, "proxy.action.speedTest")}
               >
                 {activeNodeProbing ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 ) : (
-                  <Activity className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} />
+                  <Activity className="w-3.5 h-3.5" />
                 )}
-                <span>{translate(lang, "proxy.action.speedTest")}</span>
               </button>
             ) : null}
 
@@ -747,118 +890,190 @@ export function ProxyView({
         </div>
       </div>
 
-      {/* TAB 1: Outbounds — Identical structure in both Stopped & Running states */}
+      {/* TAB 1: Outbounds — Unified Accordion Collapsible Sections */}
       {subTab === "outbounds" ? (
         <div className="space-y-3">
-          <section className="panel-surface rounded-2xl overflow-hidden">
-            <div
-              className="px-4 py-2.5 flex items-center justify-between border-b"
-              style={{ borderColor: "var(--border)" }}
-            >
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="text-[13px] font-semibold truncate">
-                  {translate(lang, "proxy.group.main")}
-                </span>
-                {activeNodeRecord ? (
-                  <span
-                    className="inline-flex items-center gap-1.5 text-[11.5px] truncate"
-                    style={{ color: "var(--muted-foreground)" }}
+          {(() => {
+            const mainExpanded = expandedGroup === "Personal VPN";
+            return (
+              <section className="panel-surface rounded-2xl overflow-hidden">
+                <div
+                  className={`px-4 py-2.5 flex items-center justify-between gap-3 ${mainExpanded ? "border-b" : ""}`}
+                  style={{ borderColor: "var(--border)" }}
+                >
+                  <button
+                    type="button"
+                    aria-expanded={mainExpanded}
+                    onClick={() => toggleGroupExpand("Personal VPN")}
+                    className="flex-1 flex items-center gap-2 min-w-0 text-left"
                   >
-                    <span>·</span>
-                    {activeRegion ? <FlagIcon code={activeRegion.code} /> : null}
-                    <span className="truncate">
-                      {activeSelectionName === "自动测速" && nodes.length > 1
-                        ? `${translate(lang, "proxy.card.auto")} → ${activeNodeRecord.name}`
-                        : activeNodeRecord.name}
+                    <ChevronDown
+                      className={`w-4 h-4 shrink-0 transition-transform ${mainExpanded ? "" : "-rotate-90"}`}
+                      style={{ color: "var(--muted-foreground)" }}
+                    />
+                    <span className="text-[13px] font-semibold truncate">
+                      {translate(lang, "proxy.group.main")}
                     </span>
-                  </span>
-                ) : null}
-              </div>
-
-              <div className="flex items-center gap-1.5 shrink-0">
-                {running ? (
-                  <button
-                    type="button"
-                    disabled={testingGroup === "Personal VPN"}
-                    onClick={() => handleTestDelay("Personal VPN")}
-                    className="btn-spring h-7 px-2.5 rounded-lg border text-[11.5px] font-medium inline-flex items-center gap-1"
-                    style={{ background: "var(--card)", borderColor: "var(--border)", color: "var(--body-foreground)" }}
-                  >
-                    {testingGroup === "Personal VPN" ? (
-                      <Loader2 className="w-3 h-3 animate-spin" />
-                    ) : (
-                      <Gauge className="w-3 h-3" />
-                    )}
-                    <span>{translate(lang, "proxy.action.testDelay")}</span>
+                    {activeNodeRecord ? (
+                      <span
+                        className="inline-flex items-center gap-1.5 text-[11.5px] truncate"
+                        style={{ color: "var(--muted-foreground)" }}
+                      >
+                        <span>·</span>
+                        {activeRegion ? <FlagIcon code={activeRegion.code} /> : null}
+                        <span className="truncate">
+                          {activeSelectionName === "自动测速" && nodes.length > 1
+                            ? `${translate(lang, "proxy.card.auto")} → ${activeNodeRecord.name}`
+                            : activeNodeRecord.name}
+                        </span>
+                        {activeLatencyMs ? (
+                          <span className="font-mono tabular-nums" style={{ color: delayTone(activeLatencyMs) }}>
+                            {activeLatencyMs}ms
+                          </span>
+                        ) : null}
+                      </span>
+                    ) : null}
                   </button>
-                ) : null}
-                {nodes.length > 0 ? (
-                  <button
-                    type="button"
-                    disabled={probingAll}
-                    onClick={onProbeAll}
-                    className="btn-spring h-7 px-2.5 rounded-lg border text-[11.5px] font-medium inline-flex items-center gap-1 disabled:opacity-50"
-                    style={{ background: "var(--card)", borderColor: "var(--border)", color: "var(--body-foreground)" }}
-                    title={translate(lang, "toolbar.probeAll")}
-                  >
-                    {probingAll ? <Loader2 className="w-3 h-3 animate-spin" /> : <Activity className="w-3 h-3" />}
-                    <span>{translate(lang, "proxy.action.probeAll")}</span>
-                  </button>
-                ) : null}
-              </div>
-            </div>
 
-            {nodes.length === 0 ? (
-              <div className="px-4 py-8 text-center text-[12.5px]" style={{ color: "var(--muted-foreground)" }}>
-                {translate(lang, "proxy.empty.noNodes")}
-              </div>
-            ) : (
-              <div className="p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                {nodes.length > 1
-                  ? renderOutboundCard({
-                      key: "自动测速",
-                      name: "自动测速",
-                      selected: activeSelectionName === "自动测速",
-                      selectable: true,
-                      delayMs: liveDelayMap.get("自动测速") ?? null,
-                      onClick: () => onSelectProxy("Personal VPN", "自动测速"),
-                    })
-                  : null}
-                {nodes.map((n) => {
-                  const isSelected =
-                    activeSelectionName === n.id ||
-                    activeSelectionName === n.name ||
-                    (nodes.length === 1 && activeNodeRecord?.id === n.id);
-                  const cardDelay = liveDelayMap.get(n.id) ?? liveDelayMap.get(n.name) ?? n.latencyMs;
-                  return renderOutboundCard({
-                    key: n.id,
-                    name: n.name,
-                    selected: isSelected,
-                    selectable: true,
-                    delayMs: cardDelay,
-                    node: n,
-                    onClick: () => onSelectProxy("Personal VPN", n.id),
-                  });
-                })}
-              </div>
-            )}
-          </section>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {running ? (
+                      <button
+                        type="button"
+                        disabled={testingGroup === "Personal VPN"}
+                        onClick={() => handleTestDelay("Personal VPN")}
+                        title={translate(lang, "proxy.action.testDelay")}
+                        aria-label={translate(lang, "proxy.action.testDelay")}
+                        className="icon-btn-sm btn-spring"
+                      >
+                        {testingGroup === "Personal VPN" ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Gauge className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    ) : null}
+                    {nodes.length > 0 ? (
+                      <button
+                        type="button"
+                        disabled={probingAll}
+                        onClick={onProbeAll}
+                        className="icon-btn-sm btn-spring disabled:opacity-50"
+                        style={{ color: "var(--accent)" }}
+                        title={translate(lang, "toolbar.probeAll")}
+                        aria-label={translate(lang, "proxy.action.probeAll")}
+                      >
+                        {probingAll ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Activity className="w-3.5 h-3.5" />}
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
 
-          {/* Optional extra scenario groups (only shown when user enabled custom service groups in Routing) */}
+                {mainExpanded ? (
+                  nodes.length === 0 ? (
+                    <div className="px-4 py-8 text-center text-[12.5px]" style={{ color: "var(--muted-foreground)" }}>
+                      {translate(lang, "proxy.empty.noNodes")}
+                    </div>
+                  ) : (
+                    <>
+                      {renderFilterBar(nodes.length, nodeGroups, nodes.length > 6)}
+
+                      <div className="p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                        {nodes.length > 1 && activeGroupFilter === "all" && !nodeQuery.trim()
+                          ? renderOutboundCard({
+                              key: "自动测速",
+                              name: "自动测速",
+                              selected: activeSelectionName === "自动测速",
+                              selectable: true,
+                              delayMs: liveDelayMap.get("自动测速") ?? null,
+                              onClick: () => onSelectProxy("Personal VPN", "自动测速"),
+                            })
+                          : null}
+                        {visibleNodes.length === 0 ? (
+                          <div
+                            className="col-span-full py-6 text-center text-[12px]"
+                            style={{ color: "var(--muted-foreground)" }}
+                          >
+                            {translate(lang, "nodes.noMatch")}
+                          </div>
+                        ) : (
+                          visibleNodes.map((n) => {
+                            const isSelected =
+                              activeSelectionName === n.id ||
+                              activeSelectionName === n.name ||
+                              (nodes.length === 1 && activeNodeRecord?.id === n.id);
+                            const cardDelay = liveDelayMap.get(n.id) ?? liveDelayMap.get(n.name) ?? n.latencyMs;
+                            return renderOutboundCard({
+                              key: n.id,
+                              name: n.name,
+                              selected: isSelected,
+                              selectable: true,
+                              delayMs: cardDelay,
+                              node: n,
+                              onClick: () => onSelectProxy("Personal VPN", n.id),
+                            });
+                          })
+                        )}
+                      </div>
+                    </>
+                  )
+                ) : null}
+              </section>
+            );
+          })()}
+
+          {/* Unified Accordion Cards for enabled scenario groups */}
           {running && extraGroups.length > 0
             ? extraGroups.map((grp) => {
+                const isExpanded = expandedGroup === grp.name;
+                const chosenMem = grp.members.find((m) => m.name === grp.now);
                 const chosenNode = grp.now ? nodeLookup.get(grp.now) : undefined;
                 const chosenReg = chosenNode
                   ? resolveRegionMeta(chosenNode.region, chosenNode.countryCode, lang)
                   : null;
+                const chosenDelay =
+                  chosenMem?.delay_ms !== undefined && chosenMem?.delay_ms !== null
+                    ? chosenMem.delay_ms
+                    : ((grp.now ? liveDelayMap.get(grp.now) : undefined) ?? chosenNode?.latencyMs ?? null);
+                const chosenTimeout =
+                  Boolean(chosenNode) &&
+                  (chosenDelay === 0 || (Boolean(chosenNode?.probeError) && (chosenDelay === null || chosenDelay <= 0)));
+                const chosenLabel =
+                  grp.now === "自动测速"
+                    ? translate(lang, "proxy.card.auto")
+                    : grp.now === "Personal VPN"
+                      ? translate(lang, "proxy.group.main")
+                      : grp.now === "DIRECT"
+                        ? translate(lang, "proxy.card.direct")
+                        : chosenNode?.name || grp.now;
+
+                const specialMembers = grp.members.filter((m) => !nodeLookup.has(m.name));
+                const memberNodes = grp.members
+                  .map((m) => ({ mem: m, node: nodeLookup.get(m.name) }))
+                  .filter((x): x is { mem: (typeof grp.members)[number]; node: NodeItem } => Boolean(x.node));
+                const memberGroups = getNodeGroups(memberNodes.map((x) => x.node));
+                const filteredNodeSet = new Set(filterNodesForDisplay(memberNodes.map((x) => x.node)).map((n) => n.id));
+                const filteredMemberNodes = memberNodes.filter((x) => filteredNodeSet.has(x.node.id));
+                const showSpecialCards = activeGroupFilter === "all" && !nodeQuery.trim();
+
                 return (
                   <section key={grp.name} className="panel-surface rounded-2xl overflow-hidden">
                     <div
-                      className="px-4 py-2.5 flex items-center justify-between border-b"
+                      className={`px-4 py-2.5 flex items-center justify-between gap-3 ${isExpanded ? "border-b" : ""}`}
                       style={{ borderColor: "var(--border)" }}
                     >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="text-[13px] font-semibold truncate">{grp.name}</span>
+                      <button
+                        type="button"
+                        aria-expanded={isExpanded}
+                        onClick={() => toggleGroupExpand(grp.name)}
+                        className="flex-1 flex items-center gap-2 min-w-0 text-left"
+                      >
+                        <ChevronDown
+                          className={`w-4 h-4 shrink-0 transition-transform ${isExpanded ? "" : "-rotate-90"}`}
+                          style={{ color: "var(--muted-foreground)" }}
+                        />
+                        <span className="text-[13px] font-semibold truncate">
+                          {scenarioDisplayName(grp.name)}
+                        </span>
                         {grp.now ? (
                           <span
                             className="inline-flex items-center gap-1.5 text-[11.5px] truncate"
@@ -866,39 +1081,78 @@ export function ProxyView({
                           >
                             <span>·</span>
                             {chosenReg ? <FlagIcon code={chosenReg.code} /> : null}
-                            <span className="truncate">{chosenNode?.name || grp.now}</span>
+                            <span className="truncate">{chosenLabel}</span>
+                            {chosenNode ? (
+                              chosenTimeout ? (
+                                <span className="font-semibold" style={{ color: "var(--danger)" }}>
+                                  {translate(lang, "proxy.delay.timeout")}
+                                </span>
+                              ) : chosenDelay && chosenDelay > 0 ? (
+                                <span className="font-mono tabular-nums" style={{ color: delayTone(chosenDelay) }}>
+                                  {chosenDelay}ms
+                                </span>
+                              ) : null
+                            ) : null}
                           </span>
                         ) : null}
-                      </div>
+                      </button>
+
                       <button
                         type="button"
                         disabled={testingGroup === grp.name}
                         onClick={() => handleTestDelay(grp.name)}
-                        className="btn-spring h-7 px-2.5 rounded-lg border text-[11.5px] font-medium inline-flex items-center gap-1"
-                        style={{ background: "var(--card)", borderColor: "var(--border)", color: "var(--body-foreground)" }}
+                        title={translate(lang, "proxy.action.testDelay")}
+                        aria-label={translate(lang, "proxy.action.testDelay")}
+                        className="icon-btn-sm btn-spring shrink-0"
                       >
                         {testingGroup === grp.name ? (
-                          <Loader2 className="w-3 h-3 animate-spin" />
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
                         ) : (
-                          <Gauge className="w-3 h-3" />
+                          <Gauge className="w-3.5 h-3.5" />
                         )}
-                        <span>{translate(lang, "proxy.action.testDelay")}</span>
                       </button>
                     </div>
 
-                    <div className="p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                      {grp.members.map((mem) =>
-                        renderOutboundCard({
-                          key: mem.name,
-                          name: mem.name,
-                          selected: grp.now === mem.name,
-                          selectable: grp.selectable,
-                          delayMs: mem.delay_ms,
-                          node: nodeLookup.get(mem.name),
-                          onClick: () => grp.selectable && onSelectProxy(grp.name, mem.name),
-                        })
-                      )}
-                    </div>
+                    {isExpanded ? (
+                      <>
+                        {renderFilterBar(memberNodes.length, memberGroups, memberNodes.length > 6)}
+
+                        <div className="p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                          {showSpecialCards
+                            ? specialMembers.map((mem) =>
+                                renderOutboundCard({
+                                  key: mem.name,
+                                  name: mem.name,
+                                  selected: grp.now === mem.name,
+                                  selectable: grp.selectable,
+                                  delayMs: mem.delay_ms,
+                                  onClick: () => grp.selectable && onSelectProxy(grp.name, mem.name),
+                                })
+                              )
+                            : null}
+                          {filteredMemberNodes.length === 0 && !showSpecialCards ? (
+                            <div
+                              className="col-span-full py-6 text-center text-[12px]"
+                              style={{ color: "var(--muted-foreground)" }}
+                            >
+                              {translate(lang, "nodes.noMatch")}
+                            </div>
+                          ) : (
+                            filteredMemberNodes.map(({ mem, node }) =>
+                              renderOutboundCard({
+                                key: mem.name,
+                                name: mem.name,
+                                selected: grp.now === mem.name,
+                                selectable: grp.selectable,
+                                delayMs: mem.delay_ms,
+                                node,
+                                onClick: () => grp.selectable && onSelectProxy(grp.name, mem.name),
+                              })
+                            )
+                          )}
+                        </div>
+                      </>
+                    ) : null}
                   </section>
                 );
               })
@@ -947,6 +1201,7 @@ export function ProxyView({
                 className="icon-btn-sm btn-spring"
                 style={{ color: "var(--danger)" }}
                 title={translate(lang, "proxy.conns.closeAll")}
+                aria-label={translate(lang, "proxy.conns.closeAll")}
               >
                 <Trash2 className="w-3.5 h-3.5" />
               </button>

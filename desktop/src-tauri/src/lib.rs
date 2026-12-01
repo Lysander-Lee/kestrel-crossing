@@ -628,7 +628,18 @@ async fn api_dispatch(
                 .get("name")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "缺少目标节点名称。".to_string())?;
-            let status = state.proxy.select_proxy(&state.workspace, group, name).await?;
+            let mut status = state.proxy.select_proxy(&state.workspace, group, name).await?;
+            if group != "Personal VPN" {
+                let mut rcfg = routing::load_routing_config(&state.workspace);
+                if let Some(sg) = rcfg.service_groups.iter_mut().find(|sg| sg.name == group) {
+                    sg.target = proxy::runtime::proxy_choice_to_routing_target(name);
+                    rcfg.preset = "custom".to_string();
+                    let saved_routing = routing::save_routing_config(&state.workspace, &rcfg)?;
+                    if let Some(obj) = status.as_object_mut() {
+                        obj.insert("routing".to_string(), serde_json::to_value(&saved_routing).unwrap_or(Value::Null));
+                    }
+                }
+            }
             state.append_log("INFO", "proxy", format!("已切换出站「{group}」→ {name}"));
             proxy::tray::sync_tray_from_status(&app, &status);
             Ok(status)
@@ -693,6 +704,8 @@ async fn api_dispatch(
             let cfg: routing::RoutingConfig =
                 serde_json::from_value(body_val).map_err(|e| format!("分流规则格式有误: {e}"))?;
             let saved = routing::save_routing_config(&state.workspace, &cfg)?;
+            let sg_names: Vec<String> = saved.service_groups.iter().map(|sg| sg.name.clone()).collect();
+            proxy::ProxyRuntimeManager::clear_service_group_choices(&state.workspace, &sg_names)?;
             state.append_log(
                 "OK",
                 "routing",

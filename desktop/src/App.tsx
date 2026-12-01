@@ -24,6 +24,7 @@ import {
   PlanItem,
   ProbeNodeResult,
   ProxyConnectionItem,
+  ProxyGroupInfo,
   ProxyStatusSnapshot,
   RestorePreview,
   RoutingConfig,
@@ -429,6 +430,74 @@ export function App() {
     };
   }, []);
 
+  const proxyChoiceToRoutingTarget = (choice: string): string => {
+    const trimmed = choice.trim();
+    if (trimmed === "自动测速") return "AUTO";
+    if (trimmed === "Personal VPN" || trimmed === "DIRECT" || trimmed === "REJECT") return trimmed;
+    if (trimmed.startsWith("分组 · ")) return `group:${trimmed.slice(5)}`;
+    return `node:${trimmed}`;
+  };
+
+  const buildDemoProxyGroups = useCallback(
+    (
+      nodeList: NodeItem[],
+      routingCfg: RoutingConfig,
+      prevGroups: ProxyGroupInfo[] = [],
+      preferRoutingTargets = false
+    ): ProxyGroupInfo[] => {
+      const prevMap = new Map(prevGroups.map((g) => [g.name, g.now]));
+      const nodeMembers = nodeList.map((n) => ({
+        name: n.id,
+        type: n.protocol,
+        delay_ms: n.latencyMs ?? 120,
+      }));
+      const defaultMain = nodeList.length > 1 ? "自动测速" : nodeList[0]?.id ?? "us-demo-01";
+      const mainMembers =
+        nodeList.length > 1
+          ? [{ name: "自动测速", type: "URLTest", delay_ms: null }, ...nodeMembers]
+          : nodeMembers;
+      const groups: ProxyGroupInfo[] = [
+        {
+          name: "Personal VPN",
+          type: "Selector",
+          selectable: true,
+          now: prevMap.get("Personal VPN") || defaultMain,
+          members: mainMembers,
+        },
+      ];
+      for (const sg of routingCfg.serviceGroups) {
+        if (!sg.enabled || sg.target === "DIRECT" || sg.target === "REJECT") continue;
+        const resolvedDefault =
+          sg.target === "AUTO"
+            ? nodeList.length > 1
+              ? "自动测速"
+              : "Personal VPN"
+            : sg.target.startsWith("node:")
+              ? sg.target.slice(5)
+              : sg.target.startsWith("group:")
+                ? nodeList.find((n) => ((n.group || "").trim() || "未分组") === sg.target.slice(6))?.id || "Personal VPN"
+                : "Personal VPN";
+        const chosenNow = preferRoutingTargets
+          ? resolvedDefault
+          : prevMap.get(sg.name) || resolvedDefault;
+        groups.push({
+          name: sg.name,
+          type: "Selector",
+          selectable: true,
+          now: chosenNow,
+          members: [
+            ...(nodeList.length > 1 ? [{ name: "自动测速", type: "URLTest", delay_ms: null }] : []),
+            { name: "Personal VPN", type: "Selector", delay_ms: null },
+            ...nodeMembers,
+            { name: "DIRECT", type: "Direct", delay_ms: null },
+          ],
+        });
+      }
+      return groups;
+    },
+    []
+  );
+
   const handleProxyStart = useCallback(async () => {
     if (!apiMode) {
       setProxyStatus((prev) =>
@@ -438,20 +507,8 @@ export function App() {
               running: true,
               lifecycle: "running",
               system_proxy_active: prev.settings.system_proxy,
-              active_node: nodes[0]?.name ?? "us-demo-01",
-              groups: [
-                {
-                  name: "Personal VPN",
-                  type: "Selector",
-                  selectable: true,
-                  now: nodes[0]?.name ?? "us-demo-01",
-                  members: nodes.map((n) => ({
-                    name: n.name,
-                    type: n.protocol,
-                    delay_ms: n.latencyMs ?? 120,
-                  })),
-                },
-              ],
+              active_node: prev.active_node ?? nodes[0]?.id ?? "us-demo-01",
+              groups: buildDemoProxyGroups(nodes, routing, prev.groups),
             }
           : prev
       );
@@ -474,7 +531,7 @@ export function App() {
     } finally {
       setProxyBusy(false);
     }
-  }, [apiMode, nodes, refreshProxyStatus, showToast]);
+  }, [apiMode, buildDemoProxyGroups, nodes, refreshProxyStatus, routing, showToast]);
 
   const handleProxyStop = useCallback(async () => {
     if (!apiMode) {
@@ -526,29 +583,16 @@ export function App() {
                 ? false
                 : Boolean(prev.tun_active);
           const nextRunning = nextSys || nextTun;
-          const nextGroups =
-            nextRunning && prev.groups.length === 0
-              ? [
-                  {
-                    name: "Personal VPN",
-                    type: "Selector",
-                    selectable: true,
-                    now: nodes[0]?.name ?? "us-demo-01",
-                    members: nodes.map((n) => ({
-                      name: n.name,
-                      type: n.protocol,
-                      delay_ms: n.latencyMs ?? 120,
-                    })),
-                  },
-                ]
-              : nextRunning
-                ? prev.groups
-                : [];
+          const nextGroups = nextRunning
+            ? prev.groups.length === 0
+              ? buildDemoProxyGroups(nodes, routing)
+              : prev.groups
+            : [];
           return {
             ...prev,
             running: nextRunning,
             lifecycle: nextRunning ? "running" : "stopped",
-            active_node: nextRunning ? prev.active_node ?? nodes[0]?.name ?? "us-demo-01" : null,
+            active_node: nextRunning ? prev.active_node ?? nodes[0]?.id ?? "us-demo-01" : null,
             groups: nextGroups,
             system_proxy_active: nextSys,
             tun_active: nextTun,
@@ -585,7 +629,7 @@ export function App() {
         setProxyBusy(false);
       }
     },
-    [apiMode, nodes, refreshProxyStatus, showToast]
+    [apiMode, buildDemoProxyGroups, nodes, refreshProxyStatus, routing, showToast]
   );
 
   const handleRelaunchElevated = useCallback(async () => {
@@ -613,11 +657,6 @@ export function App() {
       showToast((err as Error)?.message || "提权重启失败", "danger");
     }
   }, [apiMode, nodes, showToast]);
-
-  const handleProxyToggle = useCallback(() => {
-    if (proxyStatus?.running) void handleProxyStop();
-    else void handleProxyStart();
-  }, [handleProxyStart, handleProxyStop, proxyStatus?.running]);
 
   const handleProxyReload = useCallback(async () => {
     if (!apiMode) {
@@ -674,6 +713,14 @@ export function App() {
 
   const handleProxySelect = useCallback(
     async (group: string, name: string) => {
+      const displayLabel =
+        name === "自动测速"
+          ? translate(lang, "proxy.card.auto")
+          : name === "Personal VPN"
+            ? translate(lang, "proxy.group.main")
+            : name === "DIRECT"
+              ? translate(lang, "proxy.card.direct")
+              : nodes.find((n) => n.id === name || n.name === name)?.name || name;
       if (!apiMode) {
         setProxyStatus((prev) =>
           prev
@@ -684,21 +731,32 @@ export function App() {
               }
             : prev
         );
-        showToast(`已切换 ${group} → ${name}`, "ok");
+        if (group !== "Personal VPN") {
+          const nextTarget = proxyChoiceToRoutingTarget(name);
+          setRouting((prev) => ({
+            ...prev,
+            preset: "custom",
+            serviceGroups: prev.serviceGroups.map((sg) =>
+              sg.name === group ? { ...sg, target: nextTarget } : sg
+            ),
+          }));
+        }
+        showToast(`已切换 ${group} → ${displayLabel}`, "ok");
         return;
       }
       try {
-        const snap = await apiJson<ProxyStatusSnapshot>("/api/v1/proxy/select", {
+        const snap = await apiJson<ProxyStatusSnapshot & { routing?: RoutingConfig }>("/api/v1/proxy/select", {
           method: "POST",
           body: { group, name },
         });
         setProxyStatus(snap);
-        showToast(`已切换 ${group} → ${name}`, "ok");
+        if (snap.routing) setRouting(snap.routing);
+        showToast(`已切换 ${group} → ${displayLabel}`, "ok");
       } catch (err) {
         showToast((err as Error)?.message || "切换出站节点失败", "danger");
       }
     },
-    [apiMode, showToast]
+    [apiMode, lang, nodes, showToast]
   );
 
   const handleProxyTestDelay = useCallback(
@@ -1879,7 +1937,7 @@ export function App() {
         platform: data.platform,
         nodeId: firstNode,
         nodeIds: data.nodeIds,
-        tunnelIp: "10.203.219.10/32",
+        tunnelIp: `10.203.219.${10 + devices.length}/32`,
         status: "online",
         lastHandshake: "已签发独立凭据",
         pubKey: data.wgPublicKey || `DevSynthPubKey${Date.now().toString().slice(-6)}0000000000000000000000=`,
@@ -1986,7 +2044,9 @@ export function App() {
       return;
     }
     setDevices((prev) =>
-      prev.map((d) => (d.id === deviceId ? { ...d, status: "revoked", lastHandshake: "已吊销" } : d))
+      prev.map((d) =>
+        d.id === deviceId ? { ...d, status: "revoked", lastHandshake: translate(lang, "devices.revoked") } : d
+      )
     );
     showToast(`已吊销设备 ${device.name}`, "warn");
   };
@@ -2005,7 +2065,11 @@ export function App() {
           isMac={isMac}
           nodes={nodes}
           nodeCount={nodes.length}
-          deviceCount={devices.length}
+          deviceCount={
+            devices.length > 0
+              ? `${devices.filter((d) => d.status !== "revoked").length}/${devices.length}`
+              : 0
+          }
           pendingCount={pendingCount}
           gateBlocked={gateBlocked}
           logOpen={logOpen}
@@ -2014,7 +2078,8 @@ export function App() {
           proxyBusy={proxyBusy}
           lang={lang}
           onSelectView={setView}
-          onToggleProxy={handleProxyToggle}
+          onSetTakeover={(target, enabled) => void handleProxyTakeover(target, enabled)}
+          onRelaunchElevated={() => void handleRelaunchElevated()}
           onToggleLogs={() => setLogOpen((v) => !v)}
           onOpenSettings={() => setSettingsOpen(true)}
           onStartDragging={handleStartDragging}
@@ -2225,6 +2290,13 @@ export function App() {
                       return;
                     }
                     setRouting(cfg);
+                    if (proxyStatus?.running) {
+                      setProxyStatus((prev) =>
+                        prev
+                          ? { ...prev, groups: buildDemoProxyGroups(nodes, cfg, prev.groups, true) }
+                          : prev
+                      );
+                    }
                     showToast("分流规则已保存（演示模式）", "ok");
                   }}
                   onPreviewRouting={async (cfg) => {
@@ -2471,8 +2543,6 @@ export function App() {
             }}
             onClose={() => setLogOpen(false)}
           />
-
-          <ToastHost toast={toast} />
         </div>
 
         <NodeModal
@@ -2501,6 +2571,7 @@ export function App() {
           nodes={nodes}
           selectedNodeId={selectedNodeId}
           lang={lang}
+          onToast={showToast}
           onClose={() => {
             setDeviceModalOpen(false);
             setEditingDeviceId(null);
@@ -2571,6 +2642,8 @@ export function App() {
           onToast={showToast}
           onClose={() => setSettingsOpen(false)}
         />
+
+        <ToastHost toast={toast} />
       </div>
     </div>
   );

@@ -1,8 +1,9 @@
 import { Check, KeyRound, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { PillSelect } from "../components/PillSelect";
 import { Locale, translate } from "../i18n";
 import { getProtocolMeta, resolveRegionMeta } from "../lib/region";
-import { DeviceItem, NodeItem } from "../types/api";
+import { DeviceItem, NodeItem, ToastTone } from "../types/api";
 
 export interface DeviceFormSubmit {
   editingDeviceId: string | null;
@@ -18,6 +19,7 @@ interface DeviceModalProps {
   nodes: NodeItem[];
   selectedNodeId: string | null;
   lang: Locale;
+  onToast?: (msg: string, tone?: ToastTone) => void;
   onClose: () => void;
   onSave: (data: DeviceFormSubmit) => void;
 }
@@ -28,16 +30,20 @@ export function DeviceModal({
   nodes,
   selectedNodeId,
   lang,
+  onToast,
   onClose,
   onSave,
 }: DeviceModalProps) {
   const [name, setName] = useState("");
+  const [nameError, setNameError] = useState(false);
   const [platform, setPlatform] = useState("mobile");
   const [selectedNodes, setSelectedNodes] = useState<string[]>([]);
   const [wgPublicKey, setWgPublicKey] = useState("");
+  const nameInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!open) return;
+    setNameError(false);
     if (editingDevice) {
       setName(editingDevice.name);
       setPlatform(editingDevice.platform || "mobile");
@@ -63,10 +69,37 @@ export function DeviceModal({
     }
   }, [open, editingDevice, nodes, selectedNodeId]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   const toggleNode = (id: string) => {
     setSelectedNodes((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const handleSubmit = () => {
+    const cleanName = name.trim();
+    if (!cleanName) {
+      setNameError(true);
+      nameInputRef.current?.focus();
+      onToast?.(translate(lang, "deviceModal.errNameRequired"), "warn");
+      return;
+    }
+    setNameError(false);
+    onSave({
+      editingDeviceId: editingDevice ? editingDevice.id : null,
+      name: cleanName,
+      platform,
+      nodeIds: selectedNodes,
+      wgPublicKey: wgPublicKey.trim(),
+    });
   };
 
   const hasWgSelected = selectedNodes.some((id) => nodes.find((n) => n.id === id)?.protocol === "wireguard");
@@ -78,7 +111,16 @@ export function DeviceModal({
       }}
       className="modal-mask absolute inset-0 z-40 flex items-center justify-center p-4"
     >
-      <div className="sheet-glass w-full max-w-[520px] rounded-2xl overflow-hidden sheet-enter">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={
+          editingDevice
+            ? translate(lang, "deviceModal.editTitle", { name: editingDevice.name })
+            : translate(lang, "deviceModal.title")
+        }
+        className="sheet-glass w-full max-w-[520px] max-h-[calc(100vh-32px)] rounded-2xl overflow-hidden sheet-enter flex flex-col"
+      >
         <div className="px-6 py-4 border-b flex items-center justify-between" style={{ borderColor: "var(--border)" }}>
           <h3 className="text-[15px] font-semibold tracking-[-0.015em]">
             {editingDevice
@@ -103,26 +145,34 @@ export function DeviceModal({
                 {translate(lang, "deviceModal.name")}
               </label>
               <input
+                ref={nameInputRef}
                 type="text"
                 value={name}
-                onChange={(e) => setName(e.target.value)}
+                onChange={(e) => {
+                  setName(e.target.value);
+                  if (nameError && e.target.value.trim()) setNameError(false);
+                }}
                 placeholder="iPhone 16 Pro / MacBook Pro"
                 className="field-input"
+                style={nameError ? { borderColor: "var(--danger)" } : undefined}
               />
             </div>
             <div className="col-span-5">
               <label className="block mb-1 font-medium" style={{ color: "var(--muted-foreground)" }}>
                 {translate(lang, "deviceModal.platform")}
               </label>
-              <select
+              <PillSelect
                 value={platform}
-                onChange={(e) => setPlatform(e.target.value)}
-                className="field-input appearance-none"
-              >
-                <option value="mobile">{translate(lang, "deviceModal.mobile")}</option>
-                <option value="laptop">{translate(lang, "deviceModal.laptop")}</option>
-                <option value="desktop">{translate(lang, "deviceModal.desktop")}</option>
-              </select>
+                options={[
+                  { value: "mobile", label: translate(lang, "deviceModal.mobile") },
+                  { value: "laptop", label: translate(lang, "deviceModal.laptop") },
+                  { value: "desktop", label: translate(lang, "deviceModal.desktop") },
+                ]}
+                alignRight={false}
+                minWidth="100%"
+                ariaLabel={translate(lang, "deviceModal.platform")}
+                onChange={setPlatform}
+              />
             </div>
           </div>
 
@@ -206,34 +256,43 @@ export function DeviceModal({
         </div>
 
         <div
-          className="px-6 py-3.5 border-t flex items-center justify-end gap-2"
+          className="px-6 py-3.5 border-t flex items-center justify-between gap-2 shrink-0"
           style={{ background: "var(--surface-footer)", borderColor: "var(--border)" }}
         >
-          <button
-            type="button"
-            onClick={onClose}
-            className="btn-spring px-3.5 py-1.5 rounded-lg border text-[12px] font-medium"
-            style={{ background: "var(--card)", borderColor: "var(--border)" }}
-          >
-            {translate(lang, "common.cancel")}
-          </button>
-          <button
-            type="button"
-            disabled={selectedNodes.length === 0}
-            onClick={() =>
-              onSave({
-                editingDeviceId: editingDevice ? editingDevice.id : null,
-                name: name.trim() || "iPhone 16 Pro",
-                platform,
-                nodeIds: selectedNodes,
-                wgPublicKey: wgPublicKey.trim(),
-              })
-            }
-            className="btn-spring px-4 py-1.5 rounded-full text-[12px] font-semibold text-white disabled:opacity-45 disabled:cursor-not-allowed"
-            style={{ background: "var(--accent)" }}
-          >
-            {editingDevice ? translate(lang, "common.save") : translate(lang, "deviceModal.submit")}
-          </button>
+          {!editingDevice ? (
+            <button
+              type="button"
+              onClick={() => {
+                setName("iPhone 16 Pro");
+                setPlatform("mobile");
+              }}
+              className="btn-spring px-3 py-1.5 rounded-lg border text-[11.5px] font-medium"
+              style={{ background: "var(--card)", borderColor: "var(--border)", color: "var(--accent)" }}
+            >
+              {translate(lang, "common.fillExample")}
+            </button>
+          ) : (
+            <span />
+          )}
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="btn-spring px-3.5 py-1.5 rounded-lg border text-[12px] font-medium"
+              style={{ background: "var(--card)", borderColor: "var(--border)" }}
+            >
+              {translate(lang, "common.cancel")}
+            </button>
+            <button
+              type="button"
+              disabled={selectedNodes.length === 0}
+              onClick={handleSubmit}
+              className="btn-spring px-4 py-1.5 rounded-full text-[12px] font-semibold text-white disabled:opacity-45 disabled:cursor-not-allowed"
+              style={{ background: "var(--accent)" }}
+            >
+              {editingDevice ? translate(lang, "common.save") : translate(lang, "deviceModal.submit")}
+            </button>
+          </div>
         </div>
       </div>
     </div>

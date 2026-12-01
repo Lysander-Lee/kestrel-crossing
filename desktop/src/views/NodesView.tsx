@@ -93,6 +93,8 @@ export function NodesView({
     return filterOk && queryOk;
   });
 
+  const drawerOpen = Boolean(selectedNodeId);
+
   const renderNodeRow = (n: NodeItem) => {
     const selected = selectedNodeId === n.id;
     const probing = Boolean(probingNodes[n.id]);
@@ -107,9 +109,9 @@ export function NodesView({
         className="cursor-pointer transition-colors"
         style={{ background: selected ? "var(--accent-soft)" : "transparent" }}
       >
-        <td className="py-3 pl-4 pr-2">
-          <div className="flex items-center gap-1.5 whitespace-nowrap">
-            <span className="font-medium">{n.name}</span>
+        <td className="py-3 pl-3.5 pr-2 max-w-[220px]">
+          <div className="flex items-center gap-1.5 whitespace-nowrap min-w-0">
+            <span className="font-medium truncate">{n.name}</span>
             <span
               className="text-[10px] px-1.5 py-0.5 rounded font-semibold shrink-0"
               style={{ background: pMeta.bg, color: pMeta.color }}
@@ -117,15 +119,15 @@ export function NodesView({
               {pMeta.short}
             </span>
             <span
-              className="text-[10.5px] px-1.5 py-0.5 rounded font-medium max-w-[64px] truncate"
+              className="text-[10.5px] px-1.5 py-0.5 rounded font-medium max-w-[64px] truncate shrink-0"
               style={{ background: "var(--badge-bg)", color: "var(--muted-foreground)" }}
             >
               {grp}
             </span>
           </div>
-          <div className="text-[11px] flex items-center gap-1.5 whitespace-nowrap" style={{ color: "var(--muted-foreground)" }}>
+          <div className="text-[11px] flex items-center gap-1.5 whitespace-nowrap min-w-0" style={{ color: "var(--muted-foreground)" }}>
             <FlagIcon code={regMeta.code} />
-            <span>
+            <span className="truncate">
               {n.provider} · {regMeta.label}
             </span>
           </div>
@@ -133,7 +135,7 @@ export function NodesView({
         <td className="py-3 px-2 whitespace-nowrap">
           <StatusBadge status={n.status} isProbing={probing} lang={lang} />
         </td>
-        <td className="py-3 px-2 mono text-[12px] whitespace-nowrap">
+        <td className={`py-3 px-2 mono text-[12px] whitespace-nowrap ${drawerOpen ? "hidden xl:table-cell" : ""}`}>
           {n.ip}:{n.port}
         </td>
         <td className="py-3 px-2 whitespace-nowrap">
@@ -150,10 +152,13 @@ export function NodesView({
             </span>
           )}
         </td>
-        <td className="py-3 px-2 mono text-[12px] whitespace-nowrap" style={{ color: "var(--muted-foreground)" }}>
+        <td
+          className={`py-3 px-2 mono text-[12px] whitespace-nowrap ${drawerOpen ? "hidden xl:table-cell" : ""}`}
+          style={{ color: "var(--muted-foreground)" }}
+        >
           {formatRevision(n.revision)}
         </td>
-        <td className="py-3 pl-2 pr-4 text-right whitespace-nowrap">
+        <td className="py-3 pl-2 pr-3.5 text-right whitespace-nowrap">
           <div className="inline-flex items-center gap-1">
             <button
               type="button"
@@ -406,12 +411,12 @@ export function NodesView({
               className="border-b text-[11.5px] font-medium whitespace-nowrap"
               style={{ borderColor: "var(--border)", color: "var(--muted-foreground)" }}
             >
-              <th className="py-2.5 pl-4 pr-2">{translate(lang, "nodes.col.node")}</th>
+              <th className="py-2.5 pl-3.5 pr-2">{translate(lang, "nodes.col.node")}</th>
               <th className="py-2.5 px-2">{translate(lang, "nodes.col.status")}</th>
-              <th className="py-2.5 px-2">{translate(lang, "nodes.col.endpoint")}</th>
+              <th className={`py-2.5 px-2 ${drawerOpen ? "hidden xl:table-cell" : ""}`}>{translate(lang, "nodes.col.endpoint")}</th>
               <th className="py-2.5 px-2">{translate(lang, "nodes.col.perf")}</th>
-              <th className="py-2.5 px-2">{translate(lang, "nodes.col.revision")}</th>
-              <th className="py-2.5 pl-2 pr-4 text-right">{translate(lang, "nodes.col.actions")}</th>
+              <th className={`py-2.5 px-2 ${drawerOpen ? "hidden xl:table-cell" : ""}`}>{translate(lang, "nodes.col.revision")}</th>
+              <th className="py-2.5 pl-2 pr-3.5 text-right">{translate(lang, "nodes.col.actions")}</th>
             </tr>
           </thead>
           <tbody className="divide-y text-[12.5px]" style={{ borderColor: "var(--border)" }}>

@@ -162,9 +162,37 @@ export function resolveCountryMeta(
   return { key: raw, code: meta.code || "XX", label: meta.label };
 }
 
+const GROUP_EN_MAP: Record<string, string> = {
+  主力: "Primary",
+  流媒体: "Streaming",
+  备用: "Backup",
+  实验: "Lab",
+};
+
 export function formatGroupLabel(group: string | undefined, lang: Locale): string {
   const g = (group || "").trim();
-  return !g || g === "未分组" ? translate(lang, "common.ungrouped") : g;
+  if (!g || g === "未分组") return translate(lang, "common.ungrouped");
+  if (lang === "en-US" && GROUP_EN_MAP[g]) return GROUP_EN_MAP[g];
+  return g;
+}
+
+export function formatRelativeTimeLabel(raw: string | undefined, lang: Locale): string {
+  const s = (raw || "").trim();
+  if (!s) return "--";
+  if (lang !== "en-US") return s;
+  if (s === "刚刚") return translate(lang, "common.justNow");
+  if (s === "未测速") return translate(lang, "common.notProbed");
+  if (s === "尚未观测") return translate(lang, "common.notObserved");
+  if (s === "已吊销") return translate(lang, "devices.revoked");
+  if (s === "已签发独立凭据") return "Credential issued";
+  const sec = s.match(/^(\d+)\s*秒前$/);
+  if (sec) return `${sec[1]}s ago`;
+  const min = s.match(/^(\d+)\s*分钟前$/);
+  if (min) return `${min[1]}m ago`;
+  const hr = s.match(/^(\d+)\s*小时前$/);
+  if (hr) return `${hr[1]}h ago`;
+  if (s.startsWith("昨日 ")) return `Yesterday ${s.slice(3)}`;
+  return s;
 }
 
 export function getNodeGroups(nodes: NodeItem[]): Array<{ name: string; count: number }> {

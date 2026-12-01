@@ -12,10 +12,11 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { EmptyCard } from "../components/EmptyCard";
 import { StatusBadge } from "../components/StatusBadge";
 import { Locale, translate } from "../i18n";
+import { formatRelativeTimeLabel } from "../lib/region";
 import { AuthorityPublic, BackupItem, RestorePreview } from "../types/api";
 
 interface BackupsViewProps {
@@ -67,6 +68,15 @@ export function BackupsView({
   const [allowDowngrade, setAllowDowngrade] = useState(false);
   const [preview, setPreview] = useState<RestorePreview | null>(null);
   const [previewBusy, setPreviewBusy] = useState(false);
+
+  useEffect(() => {
+    if (!restoreOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setRestoreOpen(false);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [restoreOpen]);
 
   const openRestoreFor = (targetIdOrPath: string) => {
     setRestoreTarget(targetIdOrPath);
@@ -190,7 +200,13 @@ export function BackupsView({
         <div className="panel-surface rounded-2xl p-5 space-y-3.5">
           <div className="flex items-center justify-between">
             <div className="text-[13px] font-semibold">{translate(lang, "backups.createPanelTitle")}</div>
-            <button type="button" onClick={() => setCreateOpen(false)} className="icon-btn-sm rounded-full">
+            <button
+              type="button"
+              onClick={() => setCreateOpen(false)}
+              title={translate(lang, "common.close")}
+              aria-label={translate(lang, "common.close")}
+              className="icon-btn-sm rounded-full btn-spring"
+            >
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
@@ -255,52 +271,54 @@ export function BackupsView({
           onAction={() => void onCreateBackup()}
         />
       ) : (
-        <div className="panel-surface rounded-2xl overflow-x-auto">
+        <div className="panel-surface rounded-2xl overflow-x-auto w-0 min-w-full">
           <table className="w-full text-left border-collapse">
             <thead>
               <tr
                 className="border-b text-[11.5px] font-medium whitespace-nowrap"
                 style={{ borderColor: "var(--border)", color: "var(--muted-foreground)" }}
               >
-                <th className="py-2.5 pl-5 pr-3">{translate(lang, "backups.col.file")}</th>
-                <th className="py-2.5 px-3">{translate(lang, "backups.col.sig")}</th>
-                <th className="py-2.5 px-3">{translate(lang, "backups.col.gen")}</th>
-                <th className="py-2.5 px-3">{translate(lang, "backups.col.size")}</th>
-                <th className="py-2.5 px-3">{translate(lang, "backups.col.created")}</th>
-                <th className="py-2.5 pl-3 pr-5 text-right">{translate(lang, "backups.col.actions")}</th>
+                <th className="py-2.5 pl-4 pr-2">{translate(lang, "backups.col.file")}</th>
+                <th className="py-2.5 px-2">{translate(lang, "backups.col.sig")}</th>
+                <th className="py-2.5 px-2">{translate(lang, "backups.col.gen")}</th>
+                <th className="py-2.5 px-2">{translate(lang, "backups.col.size")}</th>
+                <th className="py-2.5 px-2">{translate(lang, "backups.col.created")}</th>
+                <th className="py-2.5 pl-2 pr-4 text-right">{translate(lang, "backups.col.actions")}</th>
               </tr>
             </thead>
             <tbody className="divide-y text-[12.5px]" style={{ borderColor: "var(--border)" }}>
               {backups.map((b) => (
                 <tr key={b.id} className="row-hover transition-colors">
-                  <td className="py-3 pl-5 pr-3">
-                    <div className="font-medium mono text-[12px] flex items-center gap-2">
-                      <span>{b.filename}</span>
+                  <td className="py-3 pl-4 pr-2 max-w-[260px]">
+                    <div className="font-medium mono text-[12px] flex items-center gap-1.5 min-w-0">
+                      <span className="truncate" title={b.filename}>
+                        {b.filename}
+                      </span>
                       {b.encryptionMode ? (
                         <span
-                          className="text-[10.5px] px-1.5 py-0.5 rounded-full"
+                          className="text-[10.5px] px-1.5 py-0.5 rounded-full shrink-0"
                           style={{ background: "var(--badge-bg)", color: "var(--muted-foreground)" }}
                         >
                           {b.encryptionMode}
                         </span>
                       ) : null}
                     </div>
-                    <div className="text-[11px] mono" style={{ color: "var(--tertiary-foreground)" }}>
+                    <div className="text-[11px] mono truncate" style={{ color: "var(--tertiary-foreground)" }}>
                       sha256:{b.digest.slice(0, 16)}...
                     </div>
                   </td>
-                  <td className="py-3 px-3 whitespace-nowrap">
+                  <td className="py-3 px-2 whitespace-nowrap">
                     <div className="inline-flex items-center gap-1.5">
                       <StatusBadge status={b.sigStatus} lang={lang} />
-                      <span className="text-[12px]">{b.verifiedAt}</span>
+                      <span className="text-[12px]">{formatRelativeTimeLabel(b.verifiedAt, lang)}</span>
                     </div>
                   </td>
-                  <td className="py-3 px-3 mono text-[12px] whitespace-nowrap">G{b.generation}</td>
-                  <td className="py-3 px-3 tabular-nums text-[12px] whitespace-nowrap">{b.size}</td>
-                  <td className="py-3 px-3 tabular-nums text-[12px] whitespace-nowrap" style={{ color: "var(--muted-foreground)" }}>
-                    {b.createdAt}
+                  <td className="py-3 px-2 mono text-[12px] whitespace-nowrap">G{b.generation}</td>
+                  <td className="py-3 px-2 tabular-nums text-[12px] whitespace-nowrap">{b.size}</td>
+                  <td className="py-3 px-2 tabular-nums text-[12px] whitespace-nowrap" style={{ color: "var(--muted-foreground)" }}>
+                    {formatRelativeTimeLabel(b.createdAt, lang)}
                   </td>
-                  <td className="py-3 pl-3 pr-5 text-right whitespace-nowrap">
+                  <td className="py-3 pl-2 pr-4 text-right whitespace-nowrap">
                     <div className="inline-flex items-center gap-1">
                       <button
                         type="button"
@@ -355,7 +373,12 @@ export function BackupsView({
           }}
           className="modal-mask absolute inset-0 z-40 flex items-center justify-center p-4"
         >
-          <div className="sheet-glass w-full max-w-[540px] rounded-2xl overflow-hidden sheet-enter">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={translate(lang, "backups.restoreModalTitle")}
+            className="sheet-glass w-full max-w-[540px] rounded-2xl overflow-hidden sheet-enter"
+          >
             <div className="px-6 py-4 border-b flex items-center justify-between" style={{ borderColor: "var(--border)" }}>
               <h3 className="text-[15px] font-semibold tracking-[-0.015em]">
                 {translate(lang, "backups.restoreModalTitle")}
@@ -363,6 +386,8 @@ export function BackupsView({
               <button
                 type="button"
                 onClick={() => setRestoreOpen(false)}
+                title={translate(lang, "common.close")}
+                aria-label={translate(lang, "common.close")}
                 className="icon-btn-sm rounded-full btn-spring"
               >
                 <X className="w-3.5 h-3.5" />
@@ -432,7 +457,9 @@ export function BackupsView({
                         secrets: preview.secrets_count,
                       })}
                     </div>
-                    <div>Mode: {preview.encryption_mode}</div>
+                    <div>
+                      {translate(lang, "backups.previewMode")}: {preview.encryption_mode}
+                    </div>
                   </div>
                   {preview.warnings.length > 0 ? (
                     <div

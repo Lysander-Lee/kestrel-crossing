@@ -212,6 +212,23 @@ impl ProxyRuntimeManager {
         atomic_write_json(&Self::settings_path(ws), &val)
     }
 
+    pub fn clear_service_group_choices(ws: &Path, group_names: &[String]) -> Result<(), String> {
+        if group_names.is_empty() {
+            return Ok(());
+        }
+        let mut settings = Self::load_settings(ws);
+        let mut changed = false;
+        for name in group_names {
+            if name != "Personal VPN" && settings.selected_choices.remove(name).is_some() {
+                changed = true;
+            }
+        }
+        if changed {
+            Self::save_settings(ws, &settings)?;
+        }
+        Ok(())
+    }
+
     pub async fn start(&self, ws: &Path, store: &LocalSecretStore) -> Result<Value, String> {
         if self.is_running() {
             return self.status(ws).await;
@@ -1185,6 +1202,23 @@ fn collect_workspace_vps_endpoints(ws: &Path) -> Vec<String> {
     out
 }
 
+pub fn proxy_choice_to_routing_target(choice: &str) -> String {
+    let trimmed = choice.trim();
+    match trimmed {
+        "自动测速" => "AUTO".to_string(),
+        "Personal VPN" => "Personal VPN".to_string(),
+        "DIRECT" => "DIRECT".to_string(),
+        "REJECT" => "REJECT".to_string(),
+        _ => {
+            if let Some(group_name) = trimmed.strip_prefix("分组 · ") {
+                format!("group:{group_name}")
+            } else {
+                format!("node:{trimmed}")
+            }
+        }
+    }
+}
+
 pub fn build_terminal_proxy_commands(port: u16) -> Value {
     json!({
         "powershell": format!(
@@ -1444,6 +1478,41 @@ mod tests {
             .unwrap()
             .contains("127.0.0.1:7899"));
         assert!(cmds["bash"].as_str().unwrap().contains("127.0.0.1:7899"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_bidirectional_routing_sync_helpers() {
+        assert_eq!(proxy_choice_to_routing_target("自动测速"), "AUTO");
+        assert_eq!(proxy_choice_to_routing_target("Personal VPN"), "Personal VPN");
+        assert_eq!(proxy_choice_to_routing_target("DIRECT"), "DIRECT");
+        assert_eq!(proxy_choice_to_routing_target("REJECT"), "REJECT");
+        assert_eq!(proxy_choice_to_routing_target("分组 · 主力"), "group:主力");
+        assert_eq!(proxy_choice_to_routing_target("us-gcp-01"), "node:us-gcp-01");
+
+        let dir = std::env::temp_dir().join(format!("pvm-sync-choices-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = ProxySettings::default();
+        s.selected_choices
+            .insert("Personal VPN".to_string(), "us-gcp-01".to_string());
+        s.selected_choices
+            .insert("AI 服务".to_string(), "sg-02".to_string());
+        s.selected_choices
+            .insert("流媒体".to_string(), "jp-03".to_string());
+        ProxyRuntimeManager::save_settings(&dir, &s).unwrap();
+
+        ProxyRuntimeManager::clear_service_group_choices(
+            &dir,
+            &["AI 服务".to_string(), "流媒体".to_string(), "Personal VPN".to_string()],
+        )
+        .unwrap();
+        let loaded = ProxyRuntimeManager::load_settings(&dir);
+        assert_eq!(
+            loaded.selected_choices.get("Personal VPN").map(String::as_str),
+            Some("us-gcp-01")
+        );
+        assert!(!loaded.selected_choices.contains_key("AI 服务"));
+        assert!(!loaded.selected_choices.contains_key("流媒体"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

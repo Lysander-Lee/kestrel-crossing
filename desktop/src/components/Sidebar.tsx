@@ -2,7 +2,6 @@ import {
   Archive,
   GitBranch,
   LayoutGrid,
-  Lock,
   Monitor,
   Power,
   Route,
@@ -21,7 +20,7 @@ interface SidebarProps {
   isMac: boolean;
   nodes: NodeItem[];
   nodeCount: number;
-  deviceCount: number;
+  deviceCount: number | string;
   pendingCount: number;
   gateBlocked: boolean;
   logOpen: boolean;
@@ -30,7 +29,8 @@ interface SidebarProps {
   proxyBusy: boolean;
   lang: Locale;
   onSelectView: (view: ViewKey) => void;
-  onToggleProxy: () => void;
+  onSetTakeover: (target: "sysproxy" | "tun", enabled: boolean) => void;
+  onRelaunchElevated: () => void;
   onToggleLogs: () => void;
   onOpenSettings: () => void;
   onStartDragging: (e: React.MouseEvent) => void;
@@ -51,7 +51,8 @@ export function Sidebar({
   proxyBusy,
   lang,
   onSelectView,
-  onToggleProxy,
+  onSetTakeover,
+  onRelaunchElevated,
   onToggleLogs,
   onOpenSettings,
   onStartDragging,
@@ -60,7 +61,7 @@ export function Sidebar({
     key: ViewKey;
     labelKey: string;
     icon: React.ReactNode;
-    badge?: number;
+    badge?: number | string;
     badgePending?: boolean;
   }> = [
     { key: "proxy", labelKey: "nav.proxy", icon: <Power className="w-4 h-4 shrink-0" /> },
@@ -77,9 +78,6 @@ export function Sidebar({
     },
     { key: "backups", labelKey: "nav.backups", icon: <Archive className="w-4 h-4 shrink-0" /> },
   ];
-
-  const custodyTitle = translate(lang, isMac ? "sidebar.keychainTitle" : "sidebar.dpapiTitle");
-  const custodyText = isMac ? "Keychain" : "DPAPI";
 
   return (
     <aside
@@ -105,7 +103,8 @@ export function Sidebar({
           {navItems.map((item) => {
             const active = activeView === item.key;
             const showBadge =
-              typeof item.badge === "number" && (!item.badgePending || item.badge > 0);
+              item.badge !== undefined &&
+              (!item.badgePending || (typeof item.badge === "number" && item.badge > 0));
             return (
               <button
                 key={item.key}
@@ -153,7 +152,8 @@ export function Sidebar({
           active={activeView === "proxy"}
           lang={lang}
           onOpenView={() => onSelectView("proxy")}
-          onToggle={onToggleProxy}
+          onSetTakeover={onSetTakeover}
+          onRelaunchElevated={onRelaunchElevated}
         />
 
         <button
@@ -190,21 +190,6 @@ export function Sidebar({
           </span>
           <span className="sidebar-label truncate">{translate(lang, "sidebar.settings")}</span>
         </button>
-
-        <div
-          className="w-full flex items-center gap-2.5 px-3 py-1.5 text-[11.5px] font-medium overflow-hidden whitespace-nowrap"
-          style={{ color: "var(--muted-foreground)" }}
-          title={custodyTitle}
-        >
-          <span className="relative w-4 h-4 shrink-0 inline-flex items-center justify-center">
-            <Lock className="w-3.5 h-3.5" />
-            <span
-              className="absolute -bottom-0.5 -right-0.5 w-1.5 h-1.5 rounded-full"
-              style={{ background: "var(--ok-dot)" }}
-            />
-          </span>
-          <span className="sidebar-dpapi-text">{custodyText}</span>
-        </div>
       </div>
     </aside>
   );

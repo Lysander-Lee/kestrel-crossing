@@ -1,5 +1,6 @@
 import { Check, ChevronDown, Fingerprint, Plus, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { PillSelect } from "../components/PillSelect";
 import { FlagIcon } from "../components/RegionBadge";
 import { Locale, translate } from "../i18n";
 import { apiJson } from "../lib/api";
@@ -201,7 +202,44 @@ export function NodeModal({
     return () => document.removeEventListener("click", onDocClick);
   }, [groupMenuOpen]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
   if (!open) return null;
+
+  const isValidHostOrIp = (raw: string): boolean => {
+    if (!raw || /\s/.test(raw)) return false;
+    if (/^\d+(\.\d+)*$/.test(raw)) {
+      const parts = raw.split(".");
+      if (parts.length !== 4) return false;
+      return parts.every((p) => {
+        if (!/^\d{1,3}$/.test(p)) return false;
+        const n = Number(p);
+        return n >= 0 && n <= 255;
+      });
+    }
+    if (raw.includes(":")) {
+      return /^[0-9a-fA-F:]+$/.test(raw) && raw.split(":").length >= 3;
+    }
+    return /^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/.test(
+      raw
+    );
+  };
+
+  const handleFillExample = () => {
+    if (editingNode) return;
+    setName("sg-vultr-01");
+    setIp("198.51.100.42");
+    setProvider("vultr");
+    setRegion(lang === "en-US" ? "Singapore" : "新加坡");
+    setCountryHint("SG");
+  };
 
   const handleProtocolSelect = (nextProto: NodeProtocol) => {
     if (editingNode) return;
@@ -382,6 +420,20 @@ export function NodeModal({
   };
 
   const handleSubmit = async () => {
+    const cleanName = name.trim();
+    if (!cleanName) {
+      onToast(translate(lang, "nodeModal.errNameRequired"), "warn");
+      return;
+    }
+    const cleanIp = ip.trim();
+    if (!cleanIp) {
+      onToast(translate(lang, "nodeModal.errIpRequired"), "warn");
+      return;
+    }
+    if (!isValidHostOrIp(cleanIp)) {
+      onToast(translate(lang, "nodeModal.errIpInvalid"), "warn");
+      return;
+    }
     if (sshAuthMode === "custom-key" && !sshKeyPath.trim()) {
       onToast("独立私钥模式请填写私钥路径", "warn");
       return;
@@ -400,10 +452,10 @@ export function NodeModal({
       await onSave({
         editingNodeId: editingNode?.id || null,
         protocol,
-        name: name.trim() || "hk-edge-04",
-        ip: ip.trim() || "198.51.100.99",
-        provider: provider.trim() || "vultr",
-        region: region.trim() || "新加坡",
+        name: cleanName,
+        ip: cleanIp,
+        provider: provider.trim() || "manual",
+        region: region.trim() || (lang === "en-US" ? "Unknown Region" : "未知地区"),
         sshAuthMode,
         sshUser: sshAuthMode === "managed-key" ? "pvm" : sshUser.trim() || "root",
         sshPort: Number(sshPort) || 22,
@@ -438,11 +490,20 @@ export function NodeModal({
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      className="modal-mask absolute inset-0 z-40 flex items-center justify-center p-4 overflow-y-auto"
+      className="modal-mask absolute inset-0 z-40 flex items-center justify-center p-4"
     >
-      <div className="sheet-glass w-full max-w-[520px] rounded-2xl overflow-visible sheet-enter my-auto">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={
+          editingNode
+            ? translate(lang, "nodeModal.editTitle", { name: editingNode.name })
+            : translate(lang, "nodeModal.addTitle")
+        }
+        className="sheet-glass w-full max-w-[520px] max-h-[calc(100vh-32px)] rounded-2xl overflow-hidden sheet-enter flex flex-col"
+      >
         <div
-          className="px-6 py-3.5 border-b rounded-t-2xl flex items-center justify-between"
+          className="px-6 py-3.5 border-b rounded-t-2xl flex items-center justify-between shrink-0"
           style={{ borderColor: "var(--border)" }}
         >
           <h3 className="text-[15px] font-semibold tracking-[-0.015em]">
@@ -461,7 +522,7 @@ export function NodeModal({
           </button>
         </div>
 
-        <div className="px-6 py-3.5 space-y-2.5 text-[12px]">
+        <div className="px-6 py-3.5 space-y-2.5 text-[12px] overflow-y-auto flex-1 min-h-0">
           <div>
             <div className="flex items-center justify-between mb-1">
               <label className="font-medium" style={{ color: "var(--muted-foreground)" }}>
@@ -683,7 +744,7 @@ export function NodeModal({
                 type="text"
                 readOnly
                 value={cachedAuthCommand}
-                placeholder="请在设置中检查 SSH 私钥路径"
+                placeholder={lang === "en-US" ? "Check SSH key path in Settings" : "请在设置中检查 SSH 私钥路径"}
                 className="field-input mono text-[10.5px]"
               />
             </div>
@@ -757,14 +818,18 @@ export function NodeModal({
                 <label className="block mb-1 font-medium" style={{ color: "var(--muted-foreground)" }}>
                   {translate(lang, "nodeModal.udpSource")}
                 </label>
-                <select
+                <PillSelect
                   value={sourceCidr}
-                  onChange={(e) => setSourceCidr(e.target.value)}
-                  className="field-input appearance-none"
-                >
-                  <option value="0.0.0.0/0">0.0.0.0/0</option>
-                  <option value="203.0.113.244/32">203.0.113.244/32</option>
-                </select>
+                  options={[
+                    { value: "0.0.0.0/0", label: "0.0.0.0/0" },
+                    { value: "203.0.113.244/32", label: "203.0.113.244/32" },
+                  ]}
+                  alignRight={false}
+                  openUpward
+                  minWidth="100%"
+                  ariaLabel={translate(lang, "nodeModal.udpSource")}
+                  onChange={setSourceCidr}
+                />
               </div>
             )}
           </div>
@@ -916,26 +981,40 @@ export function NodeModal({
         </div>
 
         <div
-          className="px-6 py-3.5 border-t rounded-b-2xl flex items-center justify-end gap-2"
+          className="px-6 py-3.5 border-t rounded-b-2xl flex items-center justify-between gap-2 shrink-0"
           style={{ background: "var(--surface-footer)", borderColor: "var(--border)" }}
         >
-          <button
-            type="button"
-            onClick={onClose}
-            className="btn-spring px-3.5 py-1.5 rounded-lg border text-[12px] font-medium"
-            style={{ background: "var(--card)", borderColor: "var(--border)" }}
-          >
-            {translate(lang, "common.cancel")}
-          </button>
-          <button
-            type="button"
-            disabled={saving}
-            onClick={() => void handleSubmit()}
-            className="btn-spring px-4 py-1.5 rounded-full text-[12px] font-semibold text-white disabled:opacity-50"
-            style={{ background: "var(--accent)" }}
-          >
-            {translate(lang, saving ? "common.processing" : "common.save")}
-          </button>
+          {!editingNode ? (
+            <button
+              type="button"
+              onClick={handleFillExample}
+              className="btn-spring px-3 py-1.5 rounded-lg border text-[11.5px] font-medium"
+              style={{ background: "var(--card)", borderColor: "var(--border)", color: "var(--accent)" }}
+            >
+              {translate(lang, "common.fillExample")}
+            </button>
+          ) : (
+            <span />
+          )}
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="btn-spring px-3.5 py-1.5 rounded-lg border text-[12px] font-medium"
+              style={{ background: "var(--card)", borderColor: "var(--border)" }}
+            >
+              {translate(lang, "common.cancel")}
+            </button>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void handleSubmit()}
+              className="btn-spring px-4 py-1.5 rounded-full text-[12px] font-semibold text-white disabled:opacity-50"
+              style={{ background: "var(--accent)" }}
+            >
+              {translate(lang, saving ? "common.processing" : "common.save")}
+            </button>
+          </div>
         </div>
       </div>
     </div>

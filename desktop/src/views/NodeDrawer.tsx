@@ -194,7 +194,7 @@ export function NodeDrawer({
               <span>{translate(lang, "drawer.ssh")}</span>
             </span>
             <span className="mono">
-              {node.sshUser || "root"}@{node.ip}:{node.sshPort || 22}
+              {node.sshUser || (node.sshAuthMode === "managed-key" ? "pvm" : "root")}@{node.ip}:{node.sshPort || 22}
             </span>
           </div>
 
@@ -251,7 +251,7 @@ export function NodeDrawer({
           style={{ borderColor: "var(--border)", color: "var(--tertiary-foreground)" }}
         >
           <div>{translate(lang, "drawer.hostFp")}</div>
-          <div className="mono truncate" title={node.hostFp} style={{ color: "var(--body-foreground)" }}>
+          <div className="mono break-all text-[10.5px] leading-snug" title={node.hostFp} style={{ color: "var(--body-foreground)" }}>
             {node.hostFp}
           </div>
         </div>
