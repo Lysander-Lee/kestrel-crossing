@@ -425,7 +425,7 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
     "toast.checkUpdateFailed": "检查更新失败",
     "toast.downloadSuccess": "安装包已下载并完成校验",
     "toast.downloadFailed": "下载安装包失败",
-    "toast.installerLaunched": "已启动安装程序",
+    "toast.installerLaunched": "正在启动覆盖更新，软件将自动关闭并在完成后重启",
     "toast.openUrlFailed": "打开发布页面失败",
 
     "common.refresh": "刷新",
@@ -917,7 +917,7 @@ export const MESSAGES: Record<Locale, Record<string, string>> = {
     "toast.checkUpdateFailed": "Update check failed",
     "toast.downloadSuccess": "Installer downloaded and verified",
     "toast.downloadFailed": "Installer download failed",
-    "toast.installerLaunched": "Installer launched",
+    "toast.installerLaunched": "Launching update installer; the app will close and relaunch automatically",
     "toast.openUrlFailed": "Failed to open release page",
 
     "common.refresh": "Refresh",

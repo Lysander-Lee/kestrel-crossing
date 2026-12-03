@@ -351,7 +351,7 @@ pub fn open_client_protocol_uri(raw_uri: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn open_downloaded_installer(raw_path: &str) -> Result<(), String> {
+pub fn open_downloaded_installer(raw_path: &str) -> Result<bool, String> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return Err("安装包路径不能为空。".to_string());
@@ -382,11 +382,20 @@ pub fn open_downloaded_installer(raw_path: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        Command::new("cmd.exe")
-            .args(["/C", "start", "", &target_str])
-            .creation_flags(0x0800_0000)
-            .spawn()
-            .map_err(|e| format!("启动安装程序失败：{e}"))?;
+        let clean_path = target_str.strip_prefix(r"\\?\").unwrap_or(&target_str);
+        if lower_name.ends_with(".exe") {
+            Command::new(clean_path)
+                .args(["/P", "/R", "/UPDATE"])
+                .spawn()
+                .map_err(|e| format!("启动安装程序失败：{e}"))?;
+        } else {
+            Command::new("cmd.exe")
+                .args(["/C", "start", "", clean_path])
+                .creation_flags(0x0800_0000)
+                .spawn()
+                .map_err(|e| format!("启动安装程序失败：{e}"))?;
+        }
+        Ok(true)
     }
     #[cfg(target_os = "macos")]
     {
@@ -394,6 +403,7 @@ pub fn open_downloaded_installer(raw_path: &str) -> Result<(), String> {
             .arg(&target_str)
             .spawn()
             .map_err(|e| format!("打开安装包失败：{e}"))?;
+        Ok(false)
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -401,8 +411,8 @@ pub fn open_downloaded_installer(raw_path: &str) -> Result<(), String> {
             .arg(&target_str)
             .spawn()
             .map_err(|e| format!("打开安装包失败：{e}"))?;
+        Ok(false)
     }
-    Ok(())
 }
 
 #[cfg(test)]

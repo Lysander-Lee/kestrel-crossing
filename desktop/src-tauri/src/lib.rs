@@ -926,8 +926,16 @@ async fn api_dispatch(
         }
         ("POST", "/api/v1/updates/open-file") => {
             let file_path = body_val.get("file_path").and_then(|v| v.as_str()).unwrap_or("");
-            updater::open_downloaded_installer(file_path)?;
-            Ok(json!({ "ok": true }))
+            let _ = state.proxy.stop_sync();
+            let exiting = updater::open_downloaded_installer(file_path)?;
+            if exiting {
+                let app_clone = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    app_clone.exit(0);
+                });
+            }
+            Ok(json!({ "ok": true, "exiting": exiting }))
         }
         ("POST", "/api/v1/settings/generate-ssh-key") => {
             let ws = state.workspace.clone();
