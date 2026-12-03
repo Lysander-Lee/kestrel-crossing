@@ -1,3 +1,17 @@
+## v0.2.2
+
+### Highlights
+- **Multi-Controller Shared VPS & Server-Managed Identity Keys (ADR-008)**:
+  - Multiple PCs can now manage and share the same VPS (`VLESS + Reality`, `Hysteria2`, and `WireGuard`) without overwriting each other's credentials or breaking existing connections.
+  - Server identity keys are generated and retained on the VPS; SSH probing automatically detects existing deployments and offers one-click **Incremental Join** with automatic non-colliding WireGuard IP allocation.
+  - Added remote controller management in **Node Drawer**, drift / server-key-change badges in **Nodes**, and mandatory **R3 second-confirmation** gates for key rotation, remote revocation, and uninstall.
+- **Custom System Tray Popover & Windows Updater**:
+  - Added a custom tray popover with 3-state visual status indicators and faster TUN hot-switching.
+  - Improved Windows NSIS overwrite updates with automatic pre-install proxy process cleanup.
+
+### Fixes & Polish
+- Added SSH session keepalive (`10s × 3`) to prevent long remote deployments from dropping prematurely, fixed fresh-install server key pinning on legacy specs, fixed spurious `desired.revision` diffs, and polished `ProxyView` / `NodeDrawer` / `ChangesView` typography and layout.
+
 ## v0.2.1
 
 ### Improvements & Fixes

@@ -4,6 +4,20 @@ All notable changes to **Kestrel Crossing** will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-04
+
+### Added
+- **Multi-Controller Shared VPS & Server-Managed Keys (ADR-008)**: Upgraded embedded `sing-box` and `WireGuard` remote agents to Schema 2 (with seamless Schema 1 migration), keeping Reality/WireGuard/Hysteria2 server identity keys generated and persisted on the VPS while partitioning client credentials per controller (`controllers.<controller_id>`) with `flock` + CAS concurrency guards. Added SSH probe auto-discovery for incremental join (`join_existing`), startup remote observation, drift/key-change detection with explicit sync, and mandatory R3 second-confirmation gates (`rotate-server-key`, `revoke-remote`, `uninstall`) across UI, Rust backend, and remote agents.
+- **Custom System Tray Popover & 3-State Visual Status**: Redesigned the desktop tray into a custom frameless popover with 3-state visual status badges and quick System Proxy / TUN controls.
+- **Windows NSIS Overwrite Updater**: Added pre-install proxy process cleanup and seamless Windows NSIS overwrite installation support.
+- **Dual-PC Loopback SSH E2E & 3-Protocol Live Verification**: Added an in-process `russh::server` loopback E2E test (`test_e2e_two_pcs_over_loopback_ssh_vless_and_wireguard`), a local sandbox agent runner, and an opt-in 3-protocol live verification suite (`live_verify_two_pcs_all_protocols`).
+
+### Changed
+- **Proxy Delay Probing & TUN Hot-Switch Performance**: Improved proxy latency probe accuracy, timeout diagnostics, and TUN hot-switch responsiveness.
+
+### Fixed
+- **SSH Session Keepalive & Fresh-Install Key Pinning**: Fixed `russh` session `inactivity_timeout` prematurely dropping long-running remote mutations (`keepalive_interval = 10s`, `keepalive_max = 3`), pinned newly generated server public keys on fresh installs over legacy specs, fixed `desired.revision` diff lookup (`owner.config.revision`), filtered placeholder `"未测速"` text in `ProxyView`'s header status bar, and polished `NodeDrawer` / `ChangesView` / `NodesView` typography and menu positioning.
+
 ## [0.2.1] - 2026-12-01
 
 ### Changed
