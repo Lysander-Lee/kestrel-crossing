@@ -5,7 +5,11 @@ use sha2::{Digest, Sha256};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
+
+static CACHED_MIHOMO_VERSION: OnceLock<Mutex<Option<(PathBuf, Option<SystemTime>, Option<String>)>>> =
+    OnceLock::new();
 
 const MIHOMO_RELEASE_API: &str = "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest";
 const COUNTRY_MMDB_URL: &str =
@@ -475,6 +479,16 @@ pub fn resolve_country_mmdb() -> Option<PathBuf> {
 }
 
 pub fn read_mihomo_version(exe: &Path) -> Option<String> {
+    let mtime = std::fs::metadata(exe).ok().and_then(|m| m.modified().ok());
+    let cache = CACHED_MIHOMO_VERSION.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_path, cached_mtime, cached_ver)) = guard.as_ref() {
+            if cached_path == exe && *cached_mtime == mtime && cached_ver.is_some() {
+                return cached_ver.clone();
+            }
+        }
+    }
+
     let mut cmd = Command::new(exe);
     cmd.arg("-v");
     #[cfg(windows)]
@@ -487,7 +501,13 @@ pub fn read_mihomo_version(exe: &Path) -> Option<String> {
         return None;
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    parse_mihomo_version_line(&text)
+    let parsed = parse_mihomo_version_line(&text);
+    if parsed.is_some() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((exe.to_path_buf(), mtime, parsed.clone()));
+        }
+    }
+    parsed
 }
 
 pub fn parse_mihomo_version_line(raw: &str) -> Option<String> {

@@ -1,6 +1,6 @@
 use crate::proxy::core::{
     app_runtime_root, ensure_wintun_dll, inspect_core, is_elevated, resolve_country_mmdb,
-    resolve_mihomo_executable, CoreInfo,
+    resolve_mihomo_executable, resolve_wintun_dll, CoreInfo,
 };
 use crate::proxy::sysproxy::{
     apply_system_proxy, read_os_proxy_snapshot, restore_system_proxy_if_guarded,
@@ -265,6 +265,12 @@ impl ProxyRuntimeManager {
                 let _ = std::fs::copy(&mmdb, &dest);
             }
         }
+        if let Some(wt_src) = resolve_wintun_dll() {
+            let wt_dest = runtime_dir.join("wintun.dll");
+            if !wt_dest.exists() {
+                let _ = std::fs::copy(&wt_src, &wt_dest);
+            }
+        }
         if tun_active {
             if let Some(wt_src) = ensure_wintun_dll().await? {
                 let wt_dest = runtime_dir.join("wintun.dll");
@@ -358,11 +364,12 @@ impl ProxyRuntimeManager {
         // so switching to "global" mode genuinely routes through the user's active outbound.
         let _ = put_proxy_choice(&client, &controller_addr, &secret, "GLOBAL", "Personal VPN").await;
 
-        // If TUN was requested, verify Mihomo did NOT log a TUN startup failure
+        // If TUN was requested, poll Mihomo's log until the TUN adapter binds or reports an error
         // (Mihomo keeps running even if WinTun fails to bind, so never report fake-green TUN!).
         if tun_active {
-            tokio::time::sleep(Duration::from_millis(650)).await;
-            if let Some(tun_err) = find_tun_error_in_log(&log_path, 0) {
+            if let Err(tun_err) =
+                wait_for_tun_ready_or_error(&log_path, 0, Duration::from_millis(1500)).await
+            {
                 let _ = child.kill();
                 let _ = child.wait();
                 secure_remove_file(&config_path);
@@ -519,8 +526,9 @@ impl ProxyRuntimeManager {
         }
 
         if settings.tun_enabled {
-            tokio::time::sleep(Duration::from_millis(650)).await;
-            if let Some(tun_err) = find_tun_error_in_log(&log_path, log_offset) {
+            if let Err(tun_err) =
+                wait_for_tun_ready_or_error(&log_path, log_offset, Duration::from_millis(1500)).await
+            {
                 return Err(format!(
                     "TUN 虚拟网卡启用失败（请检查是否与本机其他 TUN 冲突）：{tun_err}"
                 ));
@@ -533,10 +541,26 @@ impl ProxyRuntimeManager {
             }
         }
 
-        let _ = put_proxy_choice(&client, &ctrl_addr, &secret, "GLOBAL", "Personal VPN").await;
-        for (group, choice) in &settings.selected_choices {
-            let _ = put_proxy_choice(&client, &ctrl_addr, &secret, group, choice).await;
+        let mut choice_tasks = tokio::task::JoinSet::new();
+        {
+            let c = client.clone();
+            let addr = ctrl_addr.clone();
+            let sec = secret.clone();
+            choice_tasks.spawn(async move {
+                let _ = put_proxy_choice(&c, &addr, &sec, "GLOBAL", "Personal VPN").await;
+            });
         }
+        for (group, choice) in &settings.selected_choices {
+            let c = client.clone();
+            let addr = ctrl_addr.clone();
+            let sec = secret.clone();
+            let g = group.clone();
+            let ch = choice.clone();
+            choice_tasks.spawn(async move {
+                let _ = put_proxy_choice(&c, &addr, &sec, &g, &ch).await;
+            });
+        }
+        while choice_tasks.join_next().await.is_some() {}
 
         if sys_active {
             let vps_ips = collect_workspace_vps_endpoints(ws);
@@ -763,7 +787,73 @@ impl ProxyRuntimeManager {
                     return self.start(ws, store).await;
                 }
                 if was_running {
-                    let _ = self.reload_if_running(ws, store).await?;
+                    let runtime_meta = {
+                        let Ok(guard) = self.inner.lock() else {
+                            return Err("proxy runtime lock poisoned".to_string());
+                        };
+                        guard.instance.as_ref().map(|inst| {
+                            (
+                                inst.controller_addr.clone(),
+                                inst.secret.clone(),
+                                inst.config_path.clone(),
+                                inst.log_path.clone(),
+                            )
+                        })
+                    };
+                    if enabled {
+                        if let Some(wt_src) = ensure_wintun_dll().await? {
+                            if let Some((_, _, ref cfg_path, _)) = runtime_meta {
+                                if let Some(rt_dir) = cfg_path.parent() {
+                                    let wt_dest = rt_dir.join("wintun.dll");
+                                    if !wt_dest.exists() {
+                                        let _ = std::fs::copy(&wt_src, &wt_dest);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let mut patched = false;
+                    let can_patch = crate::routing::load_routing_config(ws).dns_mode == "fake-ip";
+                    if can_patch {
+                        if let Some((ctrl_addr, secret, _, log_path)) = runtime_meta {
+                            let log_offset = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+                            if let Ok(client) = build_no_proxy_client(Duration::from_secs(3)) {
+                                let url = format!("http://{ctrl_addr}/configs");
+                                if let Ok(resp) = client
+                                    .patch(&url)
+                                    .header("Authorization", format!("Bearer {secret}"))
+                                    .json(&json!({ "tun": { "enable": enabled } }))
+                                    .send()
+                                    .await
+                                {
+                                    if resp.status().is_success() {
+                                        if enabled {
+                                            if let Err(tun_err) = wait_for_tun_ready_or_error(
+                                                &log_path,
+                                                log_offset,
+                                                Duration::from_millis(1500),
+                                            )
+                                            .await
+                                            {
+                                                return Err(format!(
+                                                    "TUN 虚拟网卡启用失败（请检查是否与本机其他 TUN 冲突）：{tun_err}"
+                                                ));
+                                            }
+                                        }
+                                        if let Ok(mut guard) = self.inner.lock() {
+                                            if let Some(inst) = guard.instance.as_mut() {
+                                                inst.tun_active = enabled;
+                                            }
+                                        }
+                                        patched = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !patched {
+                        let _ = self.reload_if_running(ws, store).await?;
+                    }
                 }
                 self.status(ws).await
             }
@@ -803,7 +893,7 @@ impl ProxyRuntimeManager {
         let url = format!(
             "http://{ctrl_addr}/group/{}/delay?url={}&timeout={}",
             url_encode_segment(group),
-            url_encode_segment(test_url.unwrap_or("https://www.gstatic.com/generate_204")),
+            url_encode_segment(test_url.unwrap_or("http://www.gstatic.com/generate_204")),
             effective_timeout
         );
         let resp = client
@@ -1022,22 +1112,39 @@ impl ProxyRuntimeManager {
             }));
         };
 
-        // Query live proxies + connection counters from running Mihomo controller
+        // Query live proxies + connection counters concurrently from running Mihomo controller
         let client = build_no_proxy_client(Duration::from_secs(2))?;
         let mut groups = Vec::new();
         let mut active_node: Option<String> = None;
 
-        if let Ok(resp) = client
-            .get(format!("http://{ctrl_addr}/proxies"))
-            .header("Authorization", format!("Bearer {secret}"))
-            .send()
-            .await
-        {
-            if let Ok(body) = resp.json::<Value>().await {
-                let (parsed_groups, main_now) = extract_proxy_groups(&body);
-                groups = parsed_groups;
-                active_node = main_now;
+        let proxies_fut = async {
+            match client
+                .get(format!("http://{ctrl_addr}/proxies"))
+                .header("Authorization", format!("Bearer {secret}"))
+                .send()
+                .await
+            {
+                Ok(resp) => resp.json::<Value>().await.ok(),
+                Err(_) => None,
             }
+        };
+        let connections_fut = async {
+            match client
+                .get(format!("http://{ctrl_addr}/connections"))
+                .header("Authorization", format!("Bearer {secret}"))
+                .send()
+                .await
+            {
+                Ok(resp) => resp.json::<Value>().await.ok(),
+                Err(_) => None,
+            }
+        };
+        let (proxies_body, connections_body) = tokio::join!(proxies_fut, connections_fut);
+
+        if let Some(body) = proxies_body {
+            let (parsed_groups, main_now) = extract_proxy_groups(&body);
+            groups = parsed_groups;
+            active_node = main_now;
         }
 
         let mut upload_total = 0u64;
@@ -1046,38 +1153,31 @@ impl ProxyRuntimeManager {
         let mut up_bps = 0u64;
         let mut down_bps = 0u64;
 
-        if let Ok(resp) = client
-            .get(format!("http://{ctrl_addr}/connections"))
-            .header("Authorization", format!("Bearer {secret}"))
-            .send()
-            .await
-        {
-            if let Ok(body) = resp.json::<Value>().await {
-                upload_total = body["uploadTotal"].as_u64().unwrap_or(0);
-                download_total = body["downloadTotal"].as_u64().unwrap_or(0);
-                active_connections = body["connections"]
-                    .as_array()
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-                if let Ok(mut guard) = self.inner.lock() {
-                    if let Some(inst) = guard.instance.as_mut() {
-                        let now = Instant::now();
-                        if let Some(prev_at) = inst.last_sample_at {
-                            let elapsed = now.duration_since(prev_at).as_secs_f64();
-                            if elapsed >= 0.25 {
-                                up_bps = (upload_total.saturating_sub(inst.last_upload_total)
-                                    as f64
-                                    / elapsed) as u64;
-                                down_bps = (download_total
-                                    .saturating_sub(inst.last_download_total)
-                                    as f64
-                                    / elapsed) as u64;
-                            }
+        if let Some(body) = connections_body {
+            upload_total = body["uploadTotal"].as_u64().unwrap_or(0);
+            download_total = body["downloadTotal"].as_u64().unwrap_or(0);
+            active_connections = body["connections"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(0);
+            if let Ok(mut guard) = self.inner.lock() {
+                if let Some(inst) = guard.instance.as_mut() {
+                    let now = Instant::now();
+                    if let Some(prev_at) = inst.last_sample_at {
+                        let elapsed = now.duration_since(prev_at).as_secs_f64();
+                        if elapsed >= 0.25 {
+                            up_bps = (upload_total.saturating_sub(inst.last_upload_total)
+                                as f64
+                                / elapsed) as u64;
+                            down_bps = (download_total
+                                .saturating_sub(inst.last_download_total)
+                                as f64
+                                / elapsed) as u64;
                         }
-                        inst.last_upload_total = upload_total;
-                        inst.last_download_total = download_total;
-                        inst.last_sample_at = Some(now);
                     }
+                    inst.last_upload_total = upload_total;
+                    inst.last_download_total = download_total;
+                    inst.last_sample_at = Some(now);
                 }
             }
         }
@@ -1144,11 +1244,7 @@ fn render_runtime_yaml(
     controller_addr: &str,
     secret: &str,
 ) -> Result<String, String> {
-    let tun_exclude_cidrs = if settings.tun_enabled {
-        build_tun_exclude_cidrs(&collect_workspace_vps_endpoints(ws))
-    } else {
-        Vec::new()
-    };
+    let tun_exclude_cidrs = build_tun_exclude_cidrs(&collect_workspace_vps_endpoints(ws));
     let overrides = ClashRuntimeOverrides {
         mixed_port: settings.mixed_port,
         allow_lan: settings.allow_lan,
@@ -1531,6 +1627,36 @@ fn find_tun_error_in_log(path: &Path, byte_offset: u64) -> Option<String> {
     None
 }
 
+fn check_tun_log_status(path: &Path, byte_offset: u64) -> Option<Result<(), String>> {
+    if let Some(err) = find_tun_error_in_log(path, byte_offset) {
+        return Some(Err(err));
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let start = (byte_offset as usize).min(bytes.len());
+    let text = String::from_utf8_lossy(&bytes[start..]);
+    if text.contains("Tun adapter listening at:") {
+        return Some(Ok(()));
+    }
+    None
+}
+
+async fn wait_for_tun_ready_or_error(
+    path: &Path,
+    byte_offset: u64,
+    max_wait: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + max_wait;
+    loop {
+        if let Some(status) = check_tun_log_status(path, byte_offset) {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
 fn url_encode_segment(input: &str) -> String {
     input
         .bytes()
@@ -1749,8 +1875,53 @@ mod tests {
         assert!(yaml.contains("enhanced-mode: fake-ip"));
         assert!(yaml.contains("\"198.51.100.25/32\""));
 
+        let disabled_settings = ProxySettings {
+            tun_enabled: false,
+            tun_stack: "mixed".to_string(),
+            ..Default::default()
+        };
+        let disabled_yaml =
+            render_runtime_yaml(&ws, &store, &disabled_settings, "127.0.0.1:19999", "deadbeef")
+                .expect("render tun disabled yaml");
+        assert!(disabled_yaml
+            .contains("tun:\n  enable: false\n  stack: mixed\n  device: KestrelTun"));
+        assert!(disabled_yaml.contains("\"198.51.100.25/32\""));
+
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&sec);
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_tun_ready_or_error() {
+        let dir = std::env::temp_dir().join(format!("pvm-tun-log-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ok_log = dir.join("ok.log");
+        std::fs::write(
+            &ok_log,
+            "time=\"2026-01-01T00:00:00Z\" level=info msg=\"Tun adapter listening at: KestrelTun([198.19.0.1/30])\"\n",
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        assert!(
+            wait_for_tun_ready_or_error(&ok_log, 0, Duration::from_millis(1000))
+                .await
+                .is_ok()
+        );
+        assert!(t0.elapsed() < Duration::from_millis(400));
+
+        let err_log = dir.join("err.log");
+        std::fs::write(
+            &err_log,
+            "time=\"2026-01-01T00:00:00Z\" level=error msg=\"Start TUN listening error: access denied\"\n",
+        )
+        .unwrap();
+        let err = wait_for_tun_ready_or_error(&err_log, 0, Duration::from_millis(1000))
+            .await
+            .expect_err("must detect TUN startup error");
+        assert!(err.contains("Start TUN listening error"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[ignore]

@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-const IFACE_CACHE_TTL: Duration = Duration::from_secs(60);
-static CACHED_IFACE: OnceLock<Mutex<Option<(Instant, Option<String>)>>> = OnceLock::new();
+const IFACE_CACHE_TTL: Duration = Duration::from_secs(120);
+static CACHED_IFACE: OnceLock<Mutex<Option<(Instant, String)>>> = OnceLock::new();
 
 const VIRTUAL_NIC_KEYWORDS: &[&str] = &[
     "meta",
@@ -137,6 +137,123 @@ pub fn select_macos_physical_interface(route_output: &str, ifconfig_output: Opti
     ranked.into_iter().next().map(|(_, iface)| iface)
 }
 
+#[cfg(windows)]
+unsafe fn pwstr_to_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while *ptr.add(len) != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+}
+
+#[cfg(windows)]
+fn detect_physical_interface_win32() -> Option<Vec<Value>> {
+    use std::collections::HashMap;
+    use std::net::Ipv4Addr;
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetAdaptersAddresses, GetIpForwardTable2, GAA_FLAG_SKIP_ANYCAST,
+        GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+        MIB_IPFORWARD_TABLE2,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+    #[derive(Clone)]
+    struct AdapterMeta {
+        alias: String,
+        desc: String,
+        up: bool,
+        is_virtual: bool,
+        if_metric: i64,
+    }
+
+    let mut buf_len: u32 = 16 * 1024;
+    let mut buf: Vec<u8> = vec![0u8; buf_len as usize];
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut rc = unsafe {
+        GetAdaptersAddresses(
+            AF_INET as u32,
+            flags,
+            std::ptr::null(),
+            buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+            &mut buf_len,
+        )
+    };
+    if rc == ERROR_BUFFER_OVERFLOW {
+        buf.resize(buf_len as usize, 0);
+        rc = unsafe {
+            GetAdaptersAddresses(
+                AF_INET as u32,
+                flags,
+                std::ptr::null(),
+                buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut buf_len,
+            )
+        };
+    }
+    if rc != NO_ERROR {
+        return None;
+    }
+
+    let mut adapters: HashMap<u32, AdapterMeta> = HashMap::new();
+    let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+    while !cur.is_null() {
+        let a = unsafe { &*cur };
+        let if_index = unsafe { a.Anonymous1.Anonymous.IfIndex };
+        let alias = unsafe { pwstr_to_string(a.FriendlyName) };
+        let desc = unsafe { pwstr_to_string(a.Description) };
+        let up = a.OperStatus == IfOperStatusUp;
+        // 24 = IF_TYPE_SOFTWARE_LOOPBACK, 131 = IF_TYPE_TUNNEL
+        let is_virtual = a.IfType == 24 || a.IfType == 131;
+        adapters.insert(
+            if_index,
+            AdapterMeta {
+                alias,
+                desc,
+                up,
+                is_virtual,
+                if_metric: i64::from(a.Ipv4Metric),
+            },
+        );
+        cur = a.Next;
+    }
+
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    let tbl_rc = unsafe { GetIpForwardTable2(AF_INET, &mut table) };
+    if tbl_rc != NO_ERROR || table.is_null() {
+        return None;
+    }
+
+    let mut candidates = Vec::new();
+    let num = unsafe { (*table).NumEntries } as usize;
+    let rows_ptr = unsafe { (*table).Table.as_ptr() };
+    for i in 0..num {
+        let row = unsafe { &*rows_ptr.add(i) };
+        if row.DestinationPrefix.PrefixLength != 0 {
+            continue;
+        }
+        let Some(meta) = adapters.get(&row.InterfaceIndex) else {
+            continue;
+        };
+        let next_hop_raw = unsafe { row.NextHop.Ipv4.sin_addr.S_un.S_addr };
+        let next_hop = Ipv4Addr::from(u32::from_be(next_hop_raw)).to_string();
+        candidates.push(serde_json::json!({
+            "Alias": meta.alias,
+            "NextHop": next_hop,
+            "Metric": meta.if_metric + i64::from(row.Metric),
+            "Desc": meta.desc,
+            "Virtual": meta.is_virtual,
+            "Status": if meta.up { "Up" } else { "Down" },
+        }));
+    }
+    unsafe { FreeMibTable(table as *const _) };
+    Some(candidates)
+}
+
 fn detect_physical_interface_uncached() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
@@ -165,6 +282,11 @@ fn detect_physical_interface_uncached() -> Option<String> {
     }
     #[cfg(windows)]
     {
+        if let Some(list) = detect_physical_interface_win32() {
+            if let Some(selected) = select_physical_interface(&list) {
+                return Some(selected);
+            }
+        }
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let ps_script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
@@ -200,13 +322,15 @@ pub fn detect_physical_interface() -> Option<String> {
     if let Ok(guard) = cache.lock() {
         if let Some((cached_at, cached_val)) = guard.as_ref() {
             if cached_at.elapsed() < IFACE_CACHE_TTL {
-                return cached_val.clone();
+                return Some(cached_val.clone());
             }
         }
     }
     let detected = detect_physical_interface_uncached();
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), detected.clone()));
+    if let Some(ref val) = detected {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((Instant::now(), val.clone()));
+        }
     }
     detected
 }
@@ -475,6 +599,22 @@ pub fn format_probe_error(protocol: &str, endpoint: &str, mihomo_err: &str, raw_
     raw_err.to_string()
 }
 
+fn is_timeout_hint(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    ["timed out", "i/o timeout", "deadline exceeded", "context deadline exceeded"]
+        .iter()
+        .any(|k| lower.contains(k))
+}
+
+fn should_retry_probe_timeout(err: &str, log_path: &Path) -> bool {
+    if is_timeout_hint(err) {
+        return true;
+    }
+    std::fs::read_to_string(log_path)
+        .map(|raw| is_timeout_hint(&raw))
+        .unwrap_or(false)
+}
+
 pub async fn probe_node_async(spec: &Value, client_secret: &[u8], speed_test: bool) -> Result<Value, String> {
     let node_id = spec.get("node_id").and_then(|v| v.as_str()).unwrap_or("unknown");
     let protocol = spec.get("protocol").and_then(|v| v.as_str()).unwrap_or("wireguard");
@@ -564,45 +704,74 @@ pub async fn probe_node_async(spec: &Value, client_secret: &[u8], speed_test: bo
 
         let probe_res: Result<Value, String> = async {
             let ip_fut = async {
-                meta_client
-                    .get("https://api.ipify.org")
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .text()
-                    .await
-                    .map_err(|e| e.to_string())
-                    .map(|s| s.trim().to_string())
+                let mut attempt = 0;
+                loop {
+                    let res = async {
+                        meta_client
+                            .get("https://api.ipify.org")
+                            .send()
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .text()
+                            .await
+                            .map_err(|e| e.to_string())
+                            .map(|s| s.trim().to_string())
+                    }
+                    .await;
+                    match res {
+                        Ok(ip) => return Ok(ip),
+                        Err(e) if attempt == 0 && should_retry_probe_timeout(&e, &log_path) => {
+                            attempt += 1;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
             };
 
             let latency_fut = async {
-                let warm_t0 = Instant::now();
-                meta_client
-                    .get("https://www.google.com/generate_204")
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .bytes()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let warm_ms = warm_t0.elapsed().as_secs_f64() * 1000.0;
-                let sample_count = if warm_ms > 2500.0 { 1 } else { 2 };
-                let mut samples_ms: Vec<f64> = Vec::with_capacity(sample_count);
-                for _ in 0..sample_count {
-                    let t0 = Instant::now();
-                    meta_client
-                        .get("https://www.google.com/generate_204")
-                        .send()
-                        .await
-                        .map_err(|e| e.to_string())?
-                        .bytes()
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    samples_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                let mut attempt = 0;
+                loop {
+                    let res = async {
+                        let warm_t0 = Instant::now();
+                        meta_client
+                            .get("https://www.google.com/generate_204")
+                            .send()
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .bytes()
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let warm_ms = warm_t0.elapsed().as_secs_f64() * 1000.0;
+                        let sample_count = if warm_ms > 2500.0 { 1 } else { 2 };
+                        let mut samples_ms: Vec<f64> = Vec::with_capacity(sample_count);
+                        for _ in 0..sample_count {
+                            let t0 = Instant::now();
+                            meta_client
+                                .get("https://www.google.com/generate_204")
+                                .send()
+                                .await
+                                .map_err(|e| e.to_string())?
+                                .bytes()
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            samples_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                        }
+                        Ok::<i64, String>(
+                            (samples_ms.iter().sum::<f64>() / samples_ms.len() as f64).round()
+                                as i64,
+                        )
+                    }
+                    .await;
+                    match res {
+                        Ok(ms) => return Ok(ms),
+                        Err(e) if attempt == 0 && should_retry_probe_timeout(&e, &log_path) => {
+                            attempt += 1;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
-                Ok::<i64, String>(
-                    (samples_ms.iter().sum::<f64>() / samples_ms.len() as f64).round() as i64,
-                )
             };
 
             let (ip_res, lat_res) = tokio::join!(ip_fut, latency_fut);

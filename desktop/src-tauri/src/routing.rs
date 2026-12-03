@@ -529,7 +529,7 @@ pub fn render_clash_yaml_with_overrides(
 
     if has_auto {
         group_blocks.push(format!(
-            "  - name: \"自动测速\"\n    type: {group_type}\n    url: https://www.google.com/generate_204\n    interval: 300\n    tolerance: 50\n    proxies:\n{names_block}"
+            "  - name: \"自动测速\"\n    type: {group_type}\n    url: http://www.gstatic.com/generate_204\n    interval: 300\n    tolerance: 50\n    proxies:\n{names_block}"
         ));
     }
 
@@ -556,7 +556,7 @@ pub fn render_clash_yaml_with_overrides(
                 .collect();
             let sub_type = if has_auto { group_type } else { "select" };
             let extra = if has_auto {
-                "\n    url: https://www.google.com/generate_204\n    interval: 300\n    tolerance: 50"
+                "\n    url: http://www.gstatic.com/generate_204\n    interval: 300\n    tolerance: 50"
             } else {
                 ""
             };
@@ -680,7 +680,8 @@ pub fn render_clash_yaml_with_overrides(
         "dns:\n  enable: true\n  enhanced-mode: {effective_dns_mode}\n  fake-ip-range: 198.19.0.1/16\n  default-nameserver:\n    - 223.5.5.5\n    - 119.29.29.29\n  proxy-server-nameserver:\n    - 223.5.5.5\n    - 119.29.29.29\n  nameserver:\n    - 223.5.5.5\n    - 119.29.29.29\n    - https://dns.alidns.com/dns-query\n    - https://doh.pub/dns-query\n"
     );
 
-    let tun_block = if let Some(ov) = runtime_overrides.filter(|o| o.tun_enabled) {
+    let tun_block = if let Some(ov) = runtime_overrides {
+        let enable_val = ov.tun_enabled;
         let stack = match ov.tun_stack.as_str() {
             "system" => "system",
             "gvisor" => "gvisor",
@@ -693,7 +694,7 @@ pub fn render_clash_yaml_with_overrides(
             .filter(|s| !s.is_empty())
             .is_none();
         let mut block = format!(
-            "tun:\n  enable: true\n  stack: {stack}\n  device: KestrelTun\n  inet4-address:\n    - 198.19.0.1/30\n  auto-route: true\n  auto-detect-interface: {auto_detect}\n  strict-route: true\n  dns-hijack:\n    - any:53\n"
+            "tun:\n  enable: {enable_val}\n  stack: {stack}\n  device: KestrelTun\n  inet4-address:\n    - 198.19.0.1/30\n  auto-route: true\n  auto-detect-interface: {auto_detect}\n  strict-route: true\n  dns-hijack:\n    - any:53\n"
         );
         if !ov.tun_exclude_cidrs.is_empty() {
             block.push_str("  route-exclude-address:\n");
@@ -731,7 +732,9 @@ pub fn render_clash_yaml_with_overrides(
         let bind = if ov.allow_lan { "*" } else { ov.bind_address.as_str() };
         header.push_str(&format!("bind-address: \"{}\"\n", yaml_quote(bind)));
     }
-    header.push_str(&format!("mode: {mode}\nlog-level: info\nipv6: false\n"));
+    header.push_str(&format!(
+        "mode: {mode}\nlog-level: info\nipv6: false\nunified-delay: true\n"
+    ));
     if let Some(ov) = runtime_overrides {
         if let Some(ctrl) = &ov.external_controller {
             header.push_str(&format!(
@@ -1217,6 +1220,7 @@ mod tests {
 
         // 1. Clash Meta YAML
         let yaml = render_clash_yaml(&ws, &store, None, Some("url-test"), None, None).expect("clash yaml");
+        assert!(yaml.contains("unified-delay: true"));
         assert!(yaml.contains("DOMAIN-SUFFIX,corp.example.internal,DIRECT"));
         assert!(yaml.contains("name: \"AI 服务\""));
         assert!(yaml.contains("分组 · AI专线"));
