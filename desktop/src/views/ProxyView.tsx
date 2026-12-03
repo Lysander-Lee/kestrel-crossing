@@ -711,9 +711,9 @@ export function ProxyView({
               style={
                 tunLive
                   ? {
-                      background: "var(--ok-bg)",
-                      borderColor: "rgba(36, 138, 61, 0.34)",
-                      color: "var(--ok)",
+                      background: "var(--tun-bg)",
+                      borderColor: "var(--tun-border)",
+                      color: "var(--tun)",
                     }
                   : {
                       background: "var(--card)",
@@ -724,7 +724,7 @@ export function ProxyView({
             >
               <span
                 className="w-1.5 h-1.5 rounded-full shrink-0"
-                style={{ background: tunLive ? "var(--ok-dot)" : "var(--tertiary-foreground)" }}
+                style={{ background: tunLive ? "var(--tun-dot)" : "var(--tertiary-foreground)" }}
               />
               <Layers className="w-3.5 h-3.5 shrink-0" />
               <span>{translate(lang, "proxy.tun.label")}</span>

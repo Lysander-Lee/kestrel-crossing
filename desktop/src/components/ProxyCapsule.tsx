@@ -30,6 +30,7 @@ export function ProxyCapsule({
   const running = Boolean(proxy?.running);
   const sysProxyLive = running && Boolean(proxy?.system_proxy_active);
   const tunLive = running && Boolean(proxy?.tun_active);
+  const visualState = tunLive ? "tun" : sysProxyLive ? "sys" : "off";
   const isElevated = Boolean(proxy?.is_elevated ?? proxy?.core.is_elevated);
   const coreReady = Boolean(proxy?.core.available);
 
@@ -63,15 +64,33 @@ export function ProxyCapsule({
         aria-label={collapsedTitle}
         className="sidebar-nav-btn w-full flex items-center justify-center p-2 rounded-lg btn-spring"
         style={{
-          background: active ? "var(--card)" : running ? "var(--ok-bg)" : "transparent",
-          color: running ? "var(--ok)" : "var(--muted-foreground)",
+          background: active
+            ? "var(--card)"
+            : visualState === "tun"
+              ? "var(--tun-surface)"
+              : visualState === "sys"
+                ? "var(--ok-surface)"
+                : "transparent",
+          color:
+            visualState === "tun"
+              ? "var(--tun)"
+              : visualState === "sys"
+                ? "var(--ok)"
+                : "var(--muted-foreground)",
         }}
       >
         <span className="relative inline-flex items-center justify-center w-4 h-4">
           {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Power className="w-4 h-4" />}
           <span
             className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full"
-            style={{ background: running ? "var(--ok-dot)" : "var(--tertiary-foreground)" }}
+            style={{
+              background:
+                visualState === "tun"
+                  ? "var(--tun-dot)"
+                  : visualState === "sys"
+                    ? "var(--ok-dot)"
+                    : "var(--tertiary-foreground)",
+            }}
           />
         </span>
       </button>
@@ -84,8 +103,20 @@ export function ProxyCapsule({
     <div
       className="rounded-xl border p-2.5 space-y-2 transition-colors"
       style={{
-        background: running ? "var(--ok-bg)" : "var(--card)",
-        borderColor: running ? "rgba(36, 138, 61, 0.28)" : active ? "var(--border-strong)" : "var(--border)",
+        background:
+          visualState === "tun"
+            ? "var(--tun-surface)"
+            : visualState === "sys"
+              ? "var(--ok-surface)"
+              : "var(--card)",
+        borderColor:
+          visualState === "tun"
+            ? "var(--tun-border)"
+            : visualState === "sys"
+              ? "var(--ok-border)"
+              : active
+                ? "var(--border-strong)"
+                : "var(--border)",
         boxShadow: active ? "0 1px 2px rgba(0, 0, 0, 0.06)" : "none",
       }}
     >
@@ -97,7 +128,14 @@ export function ProxyCapsule({
         <div className="flex items-center gap-1.5 min-w-0">
           <span
             className="w-1.5 h-1.5 rounded-full shrink-0"
-            style={{ background: running ? "var(--ok-dot)" : "var(--tertiary-foreground)" }}
+            style={{
+              background:
+                visualState === "tun"
+                  ? "var(--tun-dot)"
+                  : visualState === "sys"
+                    ? "var(--ok-dot)"
+                    : "var(--tertiary-foreground)",
+            }}
           />
           {regMeta ? <FlagIcon code={regMeta.code} /> : null}
           <span
@@ -113,7 +151,11 @@ export function ProxyCapsule({
         ) : running ? (
           <span
             className="text-[10.5px] font-medium px-1.5 py-0.2 rounded shrink-0"
-            style={{ background: "rgba(36, 138, 61, 0.14)", color: "var(--ok)" }}
+            style={
+              visualState === "tun"
+                ? { background: "var(--tun-bg)", color: "var(--tun)" }
+                : { background: "var(--ok-bg)", color: "var(--ok)" }
+            }
           >
             {modeLabel}
           </span>
@@ -133,14 +175,14 @@ export function ProxyCapsule({
           style={
             sysProxyLive
               ? {
-                  background: "#248a3d",
+                  background: "var(--ok-btn)",
                   borderColor: "transparent",
                   color: "#ffffff",
                 }
               : {
-                  background: "var(--background)",
+                  background: "var(--card)",
                   borderColor: "var(--border)",
-                  color: "var(--muted-foreground)",
+                  color: "var(--body-foreground)",
                 }
           }
         >
@@ -172,14 +214,14 @@ export function ProxyCapsule({
           style={
             tunLive
               ? {
-                  background: "#248a3d",
+                  background: "var(--tun-btn)",
                   borderColor: "transparent",
                   color: "#ffffff",
                 }
               : {
-                  background: "var(--background)",
+                  background: "var(--card)",
                   borderColor: "var(--border)",
-                  color: "var(--muted-foreground)",
+                  color: "var(--body-foreground)",
                 }
           }
         >

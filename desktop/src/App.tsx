@@ -418,6 +418,7 @@ export function App() {
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let unlisten: (() => void) | undefined;
+    let unlistenNav: (() => void) | undefined;
     listen<ProxyStatusSnapshot>("proxy-state-changed", (ev) => {
       if (ev.payload) setProxyStatus(ev.payload);
     })
@@ -425,8 +426,18 @@ export function App() {
         unlisten = fn;
       })
       .catch(() => {});
+    listen<string>("tray-navigate", (ev) => {
+      if (ev.payload === "nodes" || ev.payload === "proxy") {
+        setView(ev.payload);
+      }
+    })
+      .then((fn) => {
+        unlistenNav = fn;
+      })
+      .catch(() => {});
     return () => {
       unlisten?.();
+      unlistenNav?.();
     };
   }, []);
 

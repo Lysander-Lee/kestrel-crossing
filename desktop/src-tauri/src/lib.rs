@@ -532,6 +532,22 @@ async fn try_hot_reload_proxy(state: &AppState) -> bool {
 }
 
 #[tauri::command]
+fn tray_show_main(app: tauri::AppHandle, view: Option<String>) {
+    proxy::tray::hide_tray_popover(&app);
+    proxy::tray::show_main_window(&app, view.as_deref());
+}
+
+#[tauri::command]
+fn tray_hide_popover(app: tauri::AppHandle) {
+    proxy::tray::hide_tray_popover(&app);
+}
+
+#[tauri::command]
+fn tray_quit_app(app: tauri::AppHandle) {
+    proxy::tray::quit_app(&app);
+}
+
+#[tauri::command]
 async fn api_dispatch(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -1334,13 +1350,25 @@ pub fn run() {
             }
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 let _ = window.hide();
             }
+            tauri::WindowEvent::Focused(false) => {
+                if window.label() == proxy::tray::TRAY_POPOVER_LABEL {
+                    let _ = window.hide();
+                    proxy::tray::mark_popover_hidden();
+                }
+            }
+            _ => {}
         })
-        .invoke_handler(tauri::generate_handler![api_dispatch])
+        .invoke_handler(tauri::generate_handler![
+            api_dispatch,
+            tray_show_main,
+            tray_hide_popover,
+            tray_quit_app
+        ])
         .build(tauri::generate_context!())
         .expect("error while building Kestrel Crossing desktop application");
 
