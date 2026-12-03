@@ -1,4 +1,5 @@
-import { Copy, Loader2, X } from "lucide-react";
+import { AlertTriangle, Copy, Loader2, X } from "lucide-react";
+import { useEffect, useState } from "react";
 import { EmptyCard } from "../components/EmptyCard";
 import { StatusBadge } from "../components/StatusBadge";
 import { Locale, translate } from "../i18n";
@@ -13,7 +14,7 @@ interface ChangesViewProps {
   onSelectPlan: (planId: string) => void;
   onCopyDigest: (digest: string) => void;
   onCancelPlan: (planId: string) => void;
-  onApproveExecute: (planId: string) => void;
+  onApproveExecute: (planId: string, opts?: { confirmR3?: boolean; confirmNodeId?: string }) => void;
 }
 
 export function ChangesView({
@@ -27,12 +28,23 @@ export function ChangesView({
   onCancelPlan,
   onApproveExecute,
 }: ChangesViewProps) {
-  if (!plans.length) {
+  const [r3Checked, setR3Checked] = useState(false);
+  const [r3TypedName, setR3TypedName] = useState("");
+
+  const selectedPlan = plans.length ? plans.find((p) => p.id === selectedPlanId) || plans[0] : null;
+
+  useEffect(() => {
+    setR3Checked(false);
+    setR3TypedName("");
+  }, [selectedPlan?.id]);
+
+  if (!selectedPlan) {
     return <EmptyCard title={translate(lang, "changes.noPlans")} />;
   }
 
-  const selectedPlan = plans.find((p) => p.id === selectedPlanId) || plans[0];
   const isApplying = applyingPlanId === selectedPlan.id;
+  const needsR3Confirm = selectedPlan.status === "pending" && Boolean(selectedPlan.requiresR3Confirm);
+  const r3Ready = !needsR3Confirm || (r3Checked && r3TypedName.trim() === selectedPlan.nodeName);
 
   return (
     <div className="grid grid-cols-12 gap-5 items-start">
@@ -59,6 +71,17 @@ export function ChangesView({
                   <div className="flex items-center gap-2 min-w-0">
                     <StatusBadge status={p.status} isProbing={applyingPlanId === p.id} lang={lang} />
                     <span className="text-[13px] font-semibold truncate">{p.nodeName}</span>
+                    {p.risk === "R3" ? (
+                      <span
+                        className="text-[10px] px-1.5 py-0.5 rounded font-semibold shrink-0"
+                        style={{
+                          background: "color-mix(in srgb, var(--danger) 14%, transparent)",
+                          color: "var(--danger)",
+                        }}
+                      >
+                        R3
+                      </span>
+                    ) : null}
                   </div>
                   <span
                     className="text-[11px] px-2 py-0.5 rounded-full font-medium shrink-0"
@@ -88,8 +111,21 @@ export function ChangesView({
             style={{ borderColor: "var(--border)" }}
           >
             <div className="min-w-0">
-              <div className="text-[14px] font-semibold truncate">
-                {selectedPlan.nodeName} · {selectedPlan.action.toUpperCase()}
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="text-[14px] font-semibold truncate">
+                  {selectedPlan.nodeName} · {selectedPlan.action.toUpperCase()}
+                </span>
+                {selectedPlan.risk === "R3" ? (
+                  <span
+                    className="text-[10px] px-1.5 py-0.5 rounded font-semibold shrink-0"
+                    style={{
+                      background: "color-mix(in srgb, var(--danger) 14%, transparent)",
+                      color: "var(--danger)",
+                    }}
+                  >
+                    R3
+                  </span>
+                ) : null}
               </div>
               <div className="text-[11.5px] mono" style={{ color: "var(--muted-foreground)" }}>
                 {selectedPlan.id} · {translate(lang, "changes.riskLevel", { risk: selectedPlan.risk })}
@@ -109,27 +145,70 @@ export function ChangesView({
 
           <div className="divide-y text-[12px]" style={{ borderColor: "var(--border)" }}>
             <div
-              className="px-5 py-2 grid grid-cols-12 font-medium"
+              className="px-5 py-2 grid grid-cols-12 gap-3 text-[11px] font-medium"
               style={{ background: "var(--hover)", color: "var(--muted-foreground)" }}
             >
-              <div className="col-span-4">{translate(lang, "changes.col.field")}</div>
+              <div className="col-span-3">{translate(lang, "changes.col.field")}</div>
               <div className="col-span-4">{translate(lang, "changes.col.before")}</div>
-              <div className="col-span-4">{translate(lang, "changes.col.after")}</div>
+              <div className="col-span-5">{translate(lang, "changes.col.after")}</div>
             </div>
             {selectedPlan.diffs.map((d) => (
-              <div key={d.field} className="px-5 py-2.5 grid grid-cols-12 gap-2 mono text-[11.5px]">
-                <div className="col-span-4 font-medium truncate" style={{ color: "var(--foreground)" }}>
+              <div key={d.field} className="px-5 py-2.5 grid grid-cols-12 gap-3 text-[12px] leading-relaxed items-start">
+                <div className="col-span-3 mono text-[11px] font-medium break-words" style={{ color: "var(--foreground)" }}>
                   {d.field}
                 </div>
-                <div className="col-span-4 truncate" style={{ color: "var(--muted-foreground)" }}>
+                <div className="col-span-4 break-words" style={{ color: "var(--muted-foreground)" }}>
                   {d.before}
                 </div>
-                <div className="col-span-4 truncate font-medium" style={{ color: "var(--accent)" }}>
+                <div className="col-span-5 break-words font-medium" style={{ color: "var(--accent)" }}>
                   {d.after}
                 </div>
               </div>
             ))}
           </div>
+
+          {needsR3Confirm ? (
+            <div
+              className="px-5 py-3.5 border-t space-y-2.5 text-[12px]"
+              style={{
+                borderColor: "color-mix(in srgb, var(--danger) 28%, transparent)",
+                background: "color-mix(in srgb, var(--danger) 8%, var(--card))",
+              }}
+            >
+              <div className="flex items-start gap-2 font-semibold" style={{ color: "var(--danger)" }}>
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{translate(lang, "changes.r3ConfirmTitle")}</span>
+              </div>
+              {selectedPlan.r3Warning ? (
+                <div className="text-[11.5px] leading-snug pl-6" style={{ color: "var(--body-foreground)" }}>
+                  {selectedPlan.r3Warning}
+                </div>
+              ) : null}
+              <label className="flex items-start gap-2 pl-6 cursor-pointer select-none text-[11.5px]">
+                <input
+                  type="checkbox"
+                  checked={r3Checked}
+                  onChange={(e) => setR3Checked(e.target.checked)}
+                  className="mt-0.5 accent-[#e5484d]"
+                />
+                <span style={{ color: "var(--body-foreground)" }}>
+                  {translate(lang, "changes.r3CheckLabel")}
+                </span>
+              </label>
+              <div className="pl-6 space-y-1">
+                <label className="block text-[11px] font-medium" style={{ color: "var(--muted-foreground)" }}>
+                  {translate(lang, "changes.r3TypeLabel", { name: selectedPlan.nodeName })}
+                </label>
+                <input
+                  type="text"
+                  value={r3TypedName}
+                  onChange={(e) => setR3TypedName(e.target.value)}
+                  placeholder={selectedPlan.nodeName}
+                  className="field-input mono text-[11.5px]"
+                />
+              </div>
+            </div>
+          ) : null}
 
           {selectedPlan.status === "pending" ? (
             <div
@@ -148,10 +227,17 @@ export function ChangesView({
               </button>
               <button
                 type="button"
-                disabled={gateBlocked || isApplying}
-                onClick={() => onApproveExecute(selectedPlan.id)}
+                disabled={gateBlocked || isApplying || !r3Ready}
+                onClick={() =>
+                  onApproveExecute(
+                    selectedPlan.id,
+                    needsR3Confirm
+                      ? { confirmR3: true, confirmNodeId: r3TypedName.trim() }
+                      : undefined
+                  )
+                }
                 className="btn-spring px-4 py-1.5 rounded-full text-[12px] font-semibold text-white inline-flex items-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed"
-                style={{ background: "var(--accent)" }}
+                style={{ background: needsR3Confirm ? "var(--danger)" : "var(--accent)" }}
               >
                 {isApplying ? (
                   <>
@@ -161,7 +247,9 @@ export function ChangesView({
                 ) : gateBlocked ? (
                   <span>{translate(lang, "drawer.gateLocked")}</span>
                 ) : (
-                  <span>{translate(lang, "changes.approveExecute")}</span>
+                  <span>
+                    {translate(lang, needsR3Confirm ? "changes.r3ApproveBtn" : "changes.approveExecute")}
+                  </span>
                 )}
               </button>
             </div>

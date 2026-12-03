@@ -88,13 +88,55 @@ fn save_devices(ws: &Path, devices: &[DeviceRecord]) -> Result<(), String> {
     atomic_write_json(&ws.join(DEVICES_FILE), &val)
 }
 
-fn allocate_wg_ip_for_node(ws: &Path, node_id: &str, existing_devices: &[DeviceRecord], exclude_device_id: Option<&str>) -> String {
-    let spec = read_json_optional(&ws.join("nodes").join(node_id).join("spec.json"));
-    let server_addr = spec
-        .as_ref()
-        .and_then(|s| s.get("server_address"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("10.203.219.1/24");
+pub fn collect_remote_used_wg_ips(ws: &Path, node_id: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let node_dir = ws.join("nodes").join(node_id);
+    if let Some(spec) = read_json_optional(&node_dir.join("spec.json")) {
+        if let Some(pa) = spec.get("peer_address").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            out.push(pa.to_string());
+        }
+        if let Some(arr) = spec.get("used_wg_ips").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
+                    out.push(s.to_string());
+                }
+            }
+        }
+    }
+    if let Some(obs) = read_json_optional(&node_dir.join("observation.json")) {
+        let guest = obs.get("guest").unwrap_or(&Value::Null);
+        if let Some(wg_peers) = guest.get("wg0_peers").and_then(|v| v.as_array()) {
+            for row in wg_peers {
+                if let Some(ip) = row.as_array().and_then(|a| a.get(1)).and_then(|v| v.as_str()) {
+                    out.push(ip.to_string());
+                }
+            }
+        }
+        if let Some(owner) = guest.get("owner") {
+            if let Some(peers) = owner.get("config").and_then(|c| c.get("peers")).and_then(|v| v.as_array()) {
+                for p in peers {
+                    if let Some(ip) = p.get("allowed_ips").and_then(|v| v.as_str()) {
+                        out.push(ip.to_string());
+                    }
+                }
+            }
+            if let Some(ctrls) = owner.get("controllers").and_then(|v| v.as_object()) {
+                for meta in ctrls.values() {
+                    if let Some(creds) = meta.get("credentials").and_then(|v| v.as_array()) {
+                        for c in creds {
+                            if let Some(ip) = c.get("allowed_ips").and_then(|v| v.as_str()) {
+                                out.push(ip.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn allocate_wg_ip_for_subnet(server_addr: &str, used_cidrs: &[String]) -> String {
     let server_ip_str = server_addr.split('/').next().unwrap_or("10.203.219.1");
     let parsed_server = server_ip_str.parse::<Ipv4Addr>().unwrap_or(Ipv4Addr::new(10, 203, 219, 1));
     let octets = parsed_server.octets();
@@ -105,29 +147,11 @@ fn allocate_wg_ip_for_node(ws: &Path, node_id: &str, existing_devices: &[DeviceR
     used.insert(255);
     used.insert(octets[3]);
 
-    if let Some(default_peer) = spec
-        .as_ref()
-        .and_then(|s| s.get("peer_address"))
-        .and_then(|v| v.as_str())
-    {
-        if let Some(ip) = default_peer.split('/').next().and_then(|s| s.parse::<Ipv4Addr>().ok()) {
+    for cidr in used_cidrs {
+        if let Some(ip) = cidr.split('/').next().and_then(|s| s.parse::<Ipv4Addr>().ok()) {
             let o = ip.octets();
             if o[0] == octets[0] && o[1] == octets[1] && o[2] == octets[2] {
                 used.insert(o[3]);
-            }
-        }
-    }
-
-    for dev in existing_devices {
-        if exclude_device_id == Some(dev.id.as_str()) || dev.status == "revoked" {
-            continue;
-        }
-        if let Some(assigned) = dev.wg_ips.get(node_id) {
-            if let Some(ip) = assigned.split('/').next().and_then(|s| s.parse::<Ipv4Addr>().ok()) {
-                let o = ip.octets();
-                if o[0] == octets[0] && o[1] == octets[1] && o[2] == octets[2] {
-                    used.insert(o[3]);
-                }
             }
         }
     }
@@ -143,6 +167,26 @@ fn allocate_wg_ip_for_node(ws: &Path, node_id: &str, existing_devices: &[DeviceR
         }
     }
     format!("{prefix}.251/32")
+}
+
+fn allocate_wg_ip_for_node(ws: &Path, node_id: &str, existing_devices: &[DeviceRecord], exclude_device_id: Option<&str>) -> String {
+    let spec = read_json_optional(&ws.join("nodes").join(node_id).join("spec.json"));
+    let server_addr = spec
+        .as_ref()
+        .and_then(|s| s.get("server_address"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("10.203.219.1/24");
+
+    let mut used_cidrs = collect_remote_used_wg_ips(ws, node_id);
+    for dev in existing_devices {
+        if exclude_device_id == Some(dev.id.as_str()) || dev.status == "revoked" {
+            continue;
+        }
+        if let Some(assigned) = dev.wg_ips.get(node_id) {
+            used_cidrs.push(assigned.clone());
+        }
+    }
+    allocate_wg_ip_for_subnet(server_addr, &used_cidrs)
 }
 
 pub fn compute_node_devices_digest(devices: &[DeviceRecord], node_id: &str) -> (String, usize) {
@@ -477,6 +521,8 @@ pub struct NodeRemoteCredentials {
     pub singbox_users: Vec<Value>,
     pub wg_peers: Vec<Value>,
     pub devices_digest: String,
+    pub controller_users: Vec<Value>,
+    pub controller_peers: Vec<Value>,
 }
 
 /// Resolves active per-device credentials for remote convergence on a specific node.
@@ -537,7 +583,136 @@ pub fn resolve_node_remote_credentials(
         singbox_users,
         wg_peers,
         devices_digest: digest,
+        controller_users: Vec::new(),
+        controller_peers: Vec::new(),
     })
+}
+
+/// Resolves controller-partitioned credentials (this controller's own desktop credential + active bound devices)
+/// so each controller maintains an isolated partition on the VPS without overwriting other controllers.
+pub fn resolve_controller_remote_credentials(
+    ws: &Path,
+    store: &LocalSecretStore,
+    node_id: &str,
+    spec: &Value,
+    controller_id: &str,
+    controller_label: &str,
+) -> Result<NodeRemoteCredentials, String> {
+    let protocol = spec.get("protocol").and_then(|v| v.as_str()).unwrap_or("wireguard");
+    let mut base = resolve_node_remote_credentials(ws, store, node_id, protocol)?;
+    let ctrl_cred_id = format!("ctrl-{controller_id}");
+    let ctrl_cred_name = format!("{controller_label} (本机)");
+
+    let devices = load_devices(ws);
+    let mut bound: Vec<&DeviceRecord> = devices
+        .iter()
+        .filter(|d| d.status != "revoked" && d.node_ids.iter().any(|n| n == node_id))
+        .collect();
+    bound.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let mut controller_users = Vec::new();
+    let mut controller_peers = Vec::new();
+
+    match protocol {
+        "vless-reality" => {
+            let cref: SecretRef = serde_json::from_value(
+                spec.get("client_key_ref")
+                    .cloned()
+                    .ok_or_else(|| format!("节点 {node_id} 缺少本地客户端 UUID 引用。"))?,
+            )
+            .map_err(|_| "节点客户端 UUID 引用无效。".to_string())?;
+            let raw = store.get(&cref)?;
+            let uuid_str = std::str::from_utf8(&raw)
+                .map_err(|_| "本机 VLESS UUID 编码异常。".to_string())?
+                .trim()
+                .to_string();
+            controller_users.push(json!({
+                "id": ctrl_cred_id,
+                "name": ctrl_cred_name,
+                "kind": "controller",
+                "uuid": uuid_str,
+            }));
+            for dev in bound {
+                let d_raw = store.get(&dev.vless_uuid_ref)?;
+                let d_uuid = std::str::from_utf8(&d_raw)
+                    .map_err(|_| format!("设备 {} 的 VLESS UUID 编码异常", dev.name))?
+                    .trim()
+                    .to_string();
+                controller_users.push(json!({
+                    "id": dev.id,
+                    "name": dev.name,
+                    "kind": "device",
+                    "uuid": d_uuid,
+                }));
+            }
+        }
+        "hysteria2" => {
+            let cref: SecretRef = serde_json::from_value(
+                spec.get("client_key_ref")
+                    .cloned()
+                    .ok_or_else(|| format!("节点 {node_id} 缺少本地客户端密码引用。"))?,
+            )
+            .map_err(|_| "节点客户端密码引用无效。".to_string())?;
+            let raw = store.get(&cref)?;
+            let pw = std::str::from_utf8(&raw)
+                .map_err(|_| "本机 Hysteria2 密码编码异常。".to_string())?
+                .trim()
+                .to_string();
+            controller_users.push(json!({
+                "id": ctrl_cred_id,
+                "name": ctrl_cred_name,
+                "kind": "controller",
+                "password": pw,
+            }));
+            for dev in bound {
+                let d_raw = store.get(&dev.hy2_password_ref)?;
+                let d_pw = std::str::from_utf8(&d_raw)
+                    .map_err(|_| format!("设备 {} 的 Hysteria2 密码编码异常", dev.name))?
+                    .trim()
+                    .to_string();
+                controller_users.push(json!({
+                    "id": dev.id,
+                    "name": dev.name,
+                    "kind": "device",
+                    "password": d_pw,
+                }));
+            }
+        }
+        _ => {
+            let peer_pk = spec
+                .get("peer_public_key")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("节点 {node_id} 缺少本机 WireGuard 公钥。"))?;
+            let peer_ip = spec
+                .get("peer_address")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("节点 {node_id} 缺少本机 WireGuard 隧道地址。"))?;
+            controller_peers.push(json!({
+                "id": ctrl_cred_id,
+                "name": ctrl_cred_name,
+                "kind": "controller",
+                "public_key": peer_pk,
+                "allowed_ips": peer_ip,
+            }));
+            for dev in bound {
+                if let Some(ip) = dev.wg_ips.get(node_id) {
+                    controller_peers.push(json!({
+                        "id": dev.id,
+                        "name": dev.name,
+                        "kind": "device",
+                        "public_key": dev.wg_public_key,
+                        "allowed_ips": ip,
+                    }));
+                }
+            }
+        }
+    }
+
+    base.controller_users = controller_users;
+    base.controller_peers = controller_peers;
+    Ok(base)
 }
 
 pub fn load_devices_view(ws: &Path) -> Vec<Value> {
@@ -547,6 +722,7 @@ pub fn load_devices_view(ws: &Path) -> Vec<Value> {
     }
     let now = unix_now();
 
+    let local_cid = crate::backup::load_authority(ws).map(|a| a.device_id);
     // Preload node specs & observations to compute real convergence status & WG handshake times.
     let mut node_needs_converge: BTreeMap<String, bool> = BTreeMap::new();
     let mut wg_handshakes: BTreeMap<String, u64> = BTreeMap::new();
@@ -564,16 +740,54 @@ pub fn load_devices_view(ws: &Path) -> Vec<Value> {
                 .and_then(|s| s.get("devices_digest"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let obs_cfg = obs
+            let obs_owner = obs
                 .as_ref()
                 .and_then(|o| o.get("guest"))
-                .and_then(|g| g.get("owner"))
-                .and_then(|ow| ow.get("config"));
-            let obs_digest = obs_cfg
-                .and_then(|c| c.get("users_hash").or_else(|| c.get("peers_hash")))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let needs = !desired_digest.is_empty() && obs_digest != desired_digest;
+                .and_then(|g| g.get("owner"));
+            let obs_schema = obs_owner
+                .and_then(|ow| ow.get("schema"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1);
+            let obs_cfg = obs_owner.and_then(|ow| ow.get("config"));
+            let needs = if obs_schema == 2 {
+                if let Some(cid) = local_cid.as_deref() {
+                    let remote_ids: BTreeSet<String> = obs_owner
+                        .and_then(|ow| ow.get("controllers"))
+                        .and_then(|c| c.get(cid))
+                        .and_then(|m| m.get("credentials"))
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter(|c| c.get("kind").and_then(|k| k.as_str()) == Some("device"))
+                                .filter_map(|c| c.get("id").and_then(|v| v.as_str()).map(ToOwned::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let local_ids: BTreeSet<String> = devices
+                        .iter()
+                        .filter(|d| d.status != "revoked" && d.node_ids.iter().any(|n| n == &nid))
+                        .map(|d| d.id.clone())
+                        .collect();
+                    let spec_rev = spec
+                        .as_ref()
+                        .and_then(|s| s.get("revision"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let obs_rev = obs_cfg
+                        .and_then(|c| c.get("revision"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    !local_ids.is_empty() && (remote_ids != local_ids || (!spec_rev.is_empty() && obs_rev != spec_rev))
+                } else {
+                    !desired_digest.is_empty()
+                }
+            } else {
+                let obs_digest = obs_cfg
+                    .and_then(|c| c.get("users_hash").or_else(|| c.get("peers_hash")))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                !desired_digest.is_empty() && obs_digest != desired_digest
+            };
             node_needs_converge.insert(nid, needs);
 
             if let Some(hs_map) = obs
@@ -717,17 +931,9 @@ mod tests {
                 name: name.to_string(),
                 protocol: proto.to_string(),
                 ip: ip.to_string(),
-                port: None,
-                sni: None,
                 provider: Some("manual".to_string()),
-                region: None,
                 group: Some("日常".to_string()),
-                ssh_user: None,
-                ssh_port: None,
-                ssh_auth_mode: None,
-                ssh_key_path: None,
-                ssh_password: None,
-                host_key: None,
+                ..Default::default()
             };
             create_node_in_workspace(&ws, &store, &p).expect("create node");
         }

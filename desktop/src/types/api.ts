@@ -13,6 +13,56 @@ export interface ToastMessage {
   tone: ToastTone;
 }
 
+export interface RemoteCredentialMeta {
+  id: string;
+  name: string;
+  kind: "controller" | "device" | "legacy" | string;
+  allowedIps?: string;
+}
+
+export interface RemoteControllerInfo {
+  id: string;
+  label: string;
+  nodeId: string;
+  updatedAt: number;
+  isSelf: boolean;
+  credentialCount: number;
+  credentials: RemoteCredentialMeta[];
+}
+
+export interface RemoteDriftItem {
+  field: string;
+  local: string;
+  remote: string;
+}
+
+export interface RemoteDriftInfo {
+  hasDrift: boolean;
+  serverKeyChanged: boolean;
+  changes: RemoteDriftItem[];
+}
+
+export interface DiscoveredDeployment {
+  protocol: NodeProtocol | string;
+  listen_port: number;
+  sni: string;
+  source_cidr: string;
+  reality_public_key?: string;
+  reality_short_id?: string;
+  flow?: string;
+  skip_cert_verify?: boolean;
+  server_public_key?: string;
+  server_address?: string;
+  ipv4_egress?: boolean;
+  port_listening?: boolean;
+  schema?: number;
+  remote_node_id?: string;
+  controllers?: RemoteControllerInfo[];
+  controller_count?: number;
+  used_wg_ips?: string[];
+  baseline?: Record<string, unknown>;
+}
+
 export interface NodeItem {
   id: string;
   name: string;
@@ -44,6 +94,11 @@ export interface NodeItem {
   hostFp: string;
   wgPub: string;
   remoteOwner?: string;
+  remoteSchema?: number;
+  remoteControllers?: RemoteControllerInfo[];
+  otherControllerCount?: number;
+  remoteDrift?: RemoteDriftInfo;
+  localControllerRegistered?: boolean;
   lastProbe: string;
   lastObserved: string;
 }
@@ -74,8 +129,12 @@ export interface PlanItem {
   id: string;
   nodeId: string;
   nodeName: string;
-  action: "install" | "update" | "destroy" | "uninstall" | string;
+  action: "install" | "update" | "destroy" | "uninstall" | "rotate-server-key" | "revoke-remote" | string;
   risk: string;
+  requiresR3Confirm?: boolean;
+  r3Warning?: string;
+  affectedControllers?: string[];
+  affectedCredentialCount?: number;
   status: "pending" | "applied" | "cancelled" | string;
   createdAt: string;
   summary: string;
@@ -114,6 +173,7 @@ export interface AuthorityPublic {
   initialized: boolean;
   workspace_id?: string;
   device_id?: string;
+  controller_label?: string;
   generation?: number;
   age_recipient?: string;
   signing_public_key_hex?: string;

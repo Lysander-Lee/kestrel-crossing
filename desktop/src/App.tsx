@@ -188,6 +188,7 @@ export function App() {
   const launchingClientRef = useRef(false);
   const subPrewarmRef = useRef<{ key: string; promise: Promise<unknown> } | null>(null);
   const autoUpdateCheckedRef = useRef(false);
+  const startupObserveRef = useRef(false);
 
   const lang = normalizeLocale(settings.language);
   useTheme(settings.theme);
@@ -337,6 +338,30 @@ export function App() {
     }, 2000);
     return () => window.clearTimeout(timer);
   }, [apiMode, checkForUpdates, hydrated, settings.autoCheckUpdates]);
+
+  // One-time startup read-only observation to detect remote drift across controllers
+  useEffect(() => {
+    if (!hydrated || !apiMode || startupObserveRef.current) return;
+    startupObserveRef.current = true;
+    const timer = window.setTimeout(() => {
+      apiJson<{
+        observed_count?: number;
+        drifted_nodes?: string[];
+        workspace?: WorkspaceSnapshot;
+      }>("/api/v1/nodes/observe-all", { method: "POST", body: {} })
+        .then((res) => {
+          if (res.workspace) applyWorkspaceSnapshot(res.workspace);
+          if (res.drifted_nodes && res.drifted_nodes.length > 0) {
+            showToast(
+              `启动同步检查：发现 ${res.drifted_nodes.length} 个节点远端配置已变更（${res.drifted_nodes.join("、")}），请在节点详情中同步`,
+              "warn"
+            );
+          }
+        })
+        .catch(() => {});
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [apiMode, applyWorkspaceSnapshot, hydrated, showToast]);
 
   const refreshProxyStatus = useCallback(async () => {
     if (!apiMode) {
@@ -1513,7 +1538,16 @@ export function App() {
     showToast(`已移除节点 ${node.name}`, "warn");
   };
 
-  const handleCreatePlanForNode = async (nodeId: string, action: "install" | "uninstall" = "install") => {
+  const handleCreatePlanForNode = async (
+    nodeId: string,
+    action: "install" | "uninstall" | "rotate-server-key" | "revoke-remote" = "install",
+    extra?: {
+      forceReplace?: boolean;
+      revokeControllers?: string[];
+      revokeCredentialIds?: string[];
+      targetLabel?: string;
+    }
+  ) => {
     if (gateBlocked) {
       showToast("门禁处于暂停状态，请先执行只读复采", "warn");
       return;
@@ -1525,6 +1559,16 @@ export function App() {
         translate(lang, "drawer.uninstallConfirm", { name: node.name, ip: node.ip })
       );
       if (!ok) return;
+    } else if (action === "rotate-server-key") {
+      const ok = window.confirm(
+        `确定为节点「${node.name}」生成 R3 服务端密钥轮换计划？\n（仅生成待审批计划；执行后所有接入端和手机客户端需同步或重导新公钥）`
+      );
+      if (!ok) return;
+    } else if (action === "revoke-remote") {
+      const ok = window.confirm(
+        `确定为节点「${node.name}」生成 R3 远端吊销计划（目标：${extra?.targetLabel || "外部凭据"}）？\n（仅生成待审批计划；批准后将立即移除对方在 VPS 上的接入权限）`
+      );
+      if (!ok) return;
     }
     if (apiMode) {
       try {
@@ -1532,7 +1576,13 @@ export function App() {
           `/api/v1/nodes/${encodeURIComponent(nodeId)}/plan`,
           {
             method: "POST",
-            body: { action, identity_file: node.sshKeyPath || settings.sshKeyPath || "" },
+            body: {
+              action,
+              force_replace: extra?.forceReplace ?? false,
+              revoke_controllers: extra?.revokeControllers ?? [],
+              revoke_credential_ids: extra?.revokeCredentialIds ?? [],
+              identity_file: node.sshKeyPath || settings.sshKeyPath || "",
+            },
           }
         );
         if (res.workspace) applyWorkspaceSnapshot(res.workspace);
@@ -1556,7 +1606,14 @@ export function App() {
         nodeId: node.id,
         nodeName: node.name,
         action,
-        risk: action === "uninstall" ? "R3" : "R2",
+        risk: action !== "install" ? "R3" : "R2",
+        requiresR3Confirm: action === "rotate-server-key" || action === "revoke-remote",
+        r3Warning:
+          action === "rotate-server-key"
+            ? "演示模式：将模拟轮换服务端身份密钥。"
+            : action === "revoke-remote"
+              ? `演示模式：将模拟从远端吊销 ${extra?.targetLabel || "外部凭据"}。`
+              : "",
         status: "pending",
         createdAt: nowTimeStr().slice(0, 5),
         summary:
@@ -1583,6 +1640,31 @@ export function App() {
     setView("changes");
     appendLog("INFO", "reconcile", `已为 ${node.name} 生成待审批计划 ${newId}`);
     showToast(`已生成计划 ${newId}，请核对摘要后批准`, "accent");
+  };
+
+  const handleSyncRemote = async (nodeId: string, acceptServerKeyChange: boolean) => {
+    if (!apiMode) {
+      showToast("演示模式下不支持远端同步", "warn");
+      return;
+    }
+    try {
+      const res = await apiJson<{ proxy_reloaded?: boolean; workspace?: WorkspaceSnapshot }>(
+        `/api/v1/nodes/${encodeURIComponent(nodeId)}/sync-remote`,
+        {
+          method: "POST",
+          body: { accept_server_key_change: acceptServerKeyChange },
+        }
+      );
+      if (res.workspace) applyWorkspaceSnapshot(res.workspace);
+      if (res.proxy_reloaded) {
+        void refreshProxyStatus();
+        showToast(`已同步 ${nodeId} 远端配置并热重载内置代理`, "ok");
+      } else {
+        showToast(`已同步 ${nodeId} 远端配置到本地`, "ok");
+      }
+    } catch (err) {
+      showToast((err as Error)?.message || "同步远端配置失败", "danger");
+    }
   };
 
   const handleCancelPlan = async (planId: string) => {
@@ -1661,6 +1743,15 @@ export function App() {
               snat: data.snat,
               hostKey: resolvedHostKey || undefined,
               fetch_host_key: !resolvedHostKey,
+              joinExisting: data.joinExisting,
+              forceReplace: data.forceReplace,
+              realityPublicKey: data.realityPublicKey,
+              realityShortId: data.realityShortId,
+              flow: data.flow,
+              serverPublicKey: data.serverPublicKey,
+              serverAddress: data.serverAddress,
+              usedWgIps: data.usedWgIps,
+              initialObservation: data.initialObservation,
             },
           });
           setNodeModalOpen(false);
@@ -1746,7 +1837,10 @@ export function App() {
     setView("nodes");
   };
 
-  const handleApproveExecute = async (planId: string) => {
+  const handleApproveExecute = async (
+    planId: string,
+    opts?: { confirmR3?: boolean; confirmNodeId?: string }
+  ) => {
     if (gateBlocked) {
       showToast("安全门禁已暂停，必须先只读复采解锁", "warn");
       return;
@@ -1764,7 +1858,11 @@ export function App() {
           `/api/v1/plans/${encodeURIComponent(targetDigest)}/approve-execute`,
           {
             method: "POST",
-            body: { identity_file: planNode?.sshKeyPath || settings.sshKeyPath || "" },
+            body: {
+              identity_file: planNode?.sshKeyPath || settings.sshKeyPath || "",
+              confirm_r3: opts?.confirmR3 ?? false,
+              confirm_node_id: opts?.confirmNodeId ?? "",
+            },
           }
         );
         setApplyingPlanId(null);
@@ -2407,7 +2505,7 @@ export function App() {
                     showToast("已复制计划 SHA-256 摘要", "ok");
                   }}
                   onCancelPlan={(planId) => void handleCancelPlan(planId)}
-                  onApproveExecute={(planId) => void handleApproveExecute(planId)}
+                  onApproveExecute={(planId, opts) => void handleApproveExecute(planId, opts)}
                 />
               ) : (
                 <BackupsView
@@ -2574,6 +2672,15 @@ export function App() {
               onDelete={(id) => void handleDeleteNode(id)}
               onCreatePlan={(id) => void handleCreatePlanForNode(id, "install")}
               onUninstallPlan={(id) => void handleCreatePlanForNode(id, "uninstall")}
+              onRotateServerKey={(id) => void handleCreatePlanForNode(id, "rotate-server-key")}
+              onSyncRemote={(id, acceptKey) => handleSyncRemote(id, acceptKey)}
+              onRevokeRemote={(id, target) =>
+                void handleCreatePlanForNode(id, "revoke-remote", {
+                  revokeControllers: target.controllerId ? [target.controllerId] : [],
+                  revokeCredentialIds: target.credentialId ? [target.credentialId] : [],
+                  targetLabel: target.label,
+                })
+              }
               onToast={showToast}
             />
           </div>

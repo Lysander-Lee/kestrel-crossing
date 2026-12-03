@@ -71,7 +71,10 @@ pub(crate) fn resolve_client_secret_for_node(
                 .to_string())
         }
         _ => {
-            let ref_val = spec.get("secret_ref").ok_or_else(|| format!("{node_id} 缺少客户端私钥引用"))?;
+            let ref_val = spec
+                .get("client_key_ref")
+                .or_else(|| spec.get("secret_ref"))
+                .ok_or_else(|| format!("{node_id} 缺少 WireGuard 客户端私钥引用"))?;
             let secret_ref: SecretRef = serde_json::from_value(ref_val.clone()).map_err(|e| e.to_string())?;
             let secret = store.get(&secret_ref)?;
             Ok(STANDARD.encode(&*secret))

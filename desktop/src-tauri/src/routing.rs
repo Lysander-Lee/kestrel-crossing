@@ -1190,17 +1190,9 @@ mod tests {
                     name: name.to_string(),
                     protocol: proto.to_string(),
                     ip: ip.to_string(),
-                    port: None,
-                    sni: None,
                     provider: Some("manual".to_string()),
-                    region: None,
                     group: Some(group.to_string()),
-                    ssh_user: None,
-                    ssh_port: None,
-                    ssh_auth_mode: None,
-                    ssh_key_path: None,
-                    ssh_password: None,
-                    host_key: None,
+                    ..Default::default()
                 },
             )
             .expect("create node");

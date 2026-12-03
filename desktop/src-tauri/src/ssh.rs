@@ -274,8 +274,13 @@ fn build_russh_config(ed25519_only_hostkey: bool, timeout: Duration) -> Arc<clie
     if ed25519_only_hostkey {
         preferred.key = Cow::Borrowed(&[Algorithm::Ed25519]);
     }
+    // Keep session alive through long-running remote operations (e.g. apt-get / systemctl / openssl
+    // up to 120s) without being prematurely terminated by the short 10s TCP connect timeout.
+    let session_inactivity = timeout.max(Duration::from_secs(150));
     Arc::new(client::Config {
-        inactivity_timeout: Some(timeout),
+        inactivity_timeout: Some(session_inactivity),
+        keepalive_interval: Some(Duration::from_secs(10)),
+        keepalive_max: 3,
         preferred,
         ..Default::default()
     })
@@ -604,11 +609,180 @@ pub async fn observe_remote(spec: &Value, auth: &SshAuth) -> Result<Value, Strin
     Ok(baseline)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct MutateOptions {
+    pub controller_id: Option<String>,
+    pub controller_label: Option<String>,
+    pub controller_users: Option<Vec<Value>>,
+    pub controller_peers: Option<Vec<Value>>,
+    pub confirm_r3: bool,
+    pub rotate_server_key: bool,
+    pub force_replace: bool,
+    pub revoke_controllers: Vec<String>,
+    pub revoke_credential_ids: Vec<String>,
+}
+
+fn summarize_owner_controllers(owner: &Value) -> Vec<Value> {
+    let schema = owner.get("schema").and_then(|v| v.as_u64()).unwrap_or(1);
+    if schema == 2 {
+        if let Some(map) = owner.get("controllers").and_then(|v| v.as_object()) {
+            let mut list = Vec::new();
+            for (cid, meta) in map {
+                let creds = meta
+                    .get("credentials")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if creds.is_empty() {
+                    continue;
+                }
+                list.push(json!({
+                    "id": cid,
+                    "label": meta.get("label").and_then(|v| v.as_str()).unwrap_or(cid),
+                    "node_id": meta.get("node_id").and_then(|v| v.as_str()).unwrap_or(""),
+                    "updated_at": meta.get("updated_at").and_then(|v| v.as_u64()).unwrap_or(0),
+                    "credentials": creds,
+                }));
+            }
+            return list;
+        }
+    }
+    vec![json!({
+        "id": "legacy",
+        "label": "Legacy",
+        "node_id": owner.get("node_id").and_then(|v| v.as_str()).unwrap_or(""),
+        "updated_at": 0,
+        "credentials": [],
+    })]
+}
+
+async fn run_agent_observe_on_handle<H: client::Handler>(
+    handle: &mut client::Handle<H>,
+    ssh_user: &str,
+    protocol: &str,
+    listen_port: u16,
+) -> Option<Value> {
+    let agent_bytes = agent_bytes_for(protocol);
+    let request = json!({
+        "action": "observe",
+        "node_id": "__discover__",
+        "config": {
+            "protocol": protocol,
+            "listen_port": listen_port,
+        }
+    });
+    let payload = serde_json::to_vec(&json!({
+        "agent": STANDARD.encode(agent_bytes),
+        "request": request,
+    }))
+    .ok()?;
+    let remote_cmd = if ssh_user == "root" {
+        REMOTE_BOOTSTRAP.to_string()
+    } else {
+        format!("sudo -n {REMOTE_BOOTSTRAP}")
+    };
+    let (exit_code, stdout, _) =
+        exec_remote_command(handle, &remote_cmd, Some(&payload), Duration::from_secs(12))
+            .await
+            .ok()?;
+    if exit_code != Some(0) {
+        return None;
+    }
+    let parsed: Value = serde_json::from_slice(&stdout).ok()?;
+    if parsed.get("status").and_then(|v| v.as_str()) != Some("observed") {
+        return None;
+    }
+    parsed.get("baseline").cloned()
+}
+
+fn build_discovered_deployment(default_proto: &str, baseline: &Value) -> Option<Value> {
+    let owner = baseline.get("owner").filter(|v| v.is_object())?;
+    let cfg = owner.get("config").filter(|v| v.is_object())?;
+    let proto = cfg
+        .get("protocol")
+        .and_then(|v| v.as_str())
+        .unwrap_or(default_proto);
+    let schema = owner.get("schema").and_then(|v| v.as_u64()).unwrap_or(1);
+    let controllers = summarize_owner_controllers(owner);
+    let mut used_wg_ips: Vec<String> = Vec::new();
+    if proto == "wireguard" {
+        if let Some(peers) = cfg.get("peers").and_then(|v| v.as_array()) {
+            for p in peers {
+                if let Some(ip) = p.get("allowed_ips").and_then(|v| v.as_str()) {
+                    if !used_wg_ips.iter().any(|x| x == ip) {
+                        used_wg_ips.push(ip.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(pa) = cfg.get("peer_address").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            if !used_wg_ips.iter().any(|x| x == pa) {
+                used_wg_ips.push(pa.to_string());
+            }
+        }
+        if let Some(wg_peers) = baseline.get("wg0_peers").and_then(|v| v.as_array()) {
+            for row in wg_peers {
+                if let Some(ip) = row.as_array().and_then(|a| a.get(1)).and_then(|v| v.as_str()) {
+                    if !used_wg_ips.iter().any(|x| x == ip) {
+                        used_wg_ips.push(ip.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let port_listening = baseline
+        .get("port_listening")
+        .or_else(|| baseline.get("udp_port_listening"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    Some(json!({
+        "protocol": proto,
+        "listen_port": cfg.get("listen_port").cloned().unwrap_or(json!(if proto == "vless-reality" { 443 } else if proto == "hysteria2" { 8443 } else { 51820 })),
+        "sni": cfg.get("sni").and_then(|v| v.as_str()).unwrap_or(""),
+        "source_cidr": cfg.get("source_cidr").and_then(|v| v.as_str()).unwrap_or("0.0.0.0/0"),
+        "reality_public_key": cfg.get("reality_public_key").and_then(|v| v.as_str()).unwrap_or(""),
+        "reality_short_id": cfg.get("reality_short_id").and_then(|v| v.as_str()).unwrap_or(""),
+        "flow": cfg.get("flow").and_then(|v| v.as_str()).unwrap_or("xtls-rprx-vision"),
+        "skip_cert_verify": cfg.get("skip_cert_verify").and_then(|v| v.as_bool()).unwrap_or(true),
+        "server_public_key": cfg.get("server_public_key").and_then(|v| v.as_str()).unwrap_or(""),
+        "server_address": cfg.get("server_address").and_then(|v| v.as_str()).unwrap_or(""),
+        "ipv4_egress": cfg.get("ipv4_egress").and_then(|v| v.as_bool()).unwrap_or(true),
+        "port_listening": port_listening,
+        "schema": schema,
+        "remote_node_id": owner.get("node_id").and_then(|v| v.as_str()).unwrap_or(""),
+        "controllers": controllers,
+        "controller_count": controllers.len(),
+        "used_wg_ips": used_wg_ips,
+        "baseline": baseline,
+    }))
+}
+
+async fn discover_remote_deployments_on_handle<H: client::Handler>(
+    handle: &mut client::Handle<H>,
+    ssh_user: &str,
+) -> (Value, Vec<Value>) {
+    let mut deployments = Vec::new();
+    if let Some(sb_base) = run_agent_observe_on_handle(handle, ssh_user, "vless-reality", 443).await {
+        if let Some(dep) = build_discovered_deployment("vless-reality", &sb_base) {
+            deployments.push(dep);
+        }
+    }
+    if let Some(wg_base) = run_agent_observe_on_handle(handle, ssh_user, "wireguard", 51820).await {
+        if let Some(dep) = build_discovered_deployment("wireguard", &wg_base) {
+            deployments.push(dep);
+        }
+    }
+    let primary = deployments.first().cloned().unwrap_or(Value::Null);
+    (primary, deployments)
+}
+
 pub async fn mutate_remote(
     plan: &Value,
     private_key: Option<&[u8]>,
     client_secret: Option<&[u8]>,
     extra_creds: Option<&crate::devices::NodeRemoteCredentials>,
+    opts: &MutateOptions,
     auth: &SshAuth,
 ) -> Result<Value, String> {
     let spec = plan.get("spec").ok_or_else(|| "Plan missing spec.".to_string())?;
@@ -618,62 +792,90 @@ pub async fn mutate_remote(
             "protocol": "vless-reality",
             "revision": spec["revision"],
             "listen_port": spec.get("listen_port").and_then(|v| v.as_u64()).unwrap_or(443),
-            "sni": spec["sni"],
+            "sni": spec.get("sni").and_then(|v| v.as_str()).unwrap_or("www.apple.com"),
             "source_cidr": spec.get("source_cidr").and_then(|v| v.as_str()).unwrap_or("0.0.0.0/0"),
-            "reality_public_key": spec["reality_public_key"],
-            "reality_short_id": spec["reality_short_id"],
+            "reality_public_key": spec.get("reality_public_key").and_then(|v| v.as_str()).unwrap_or(""),
+            "reality_short_id": spec.get("reality_short_id").and_then(|v| v.as_str()).unwrap_or(""),
             "flow": spec.get("flow").and_then(|v| v.as_str()).unwrap_or("xtls-rprx-vision"),
         }),
         "hysteria2" => json!({
             "protocol": "hysteria2",
             "revision": spec["revision"],
             "listen_port": spec.get("listen_port").and_then(|v| v.as_u64()).unwrap_or(8443),
-            "sni": spec["sni"],
+            "sni": spec.get("sni").and_then(|v| v.as_str()).unwrap_or("bing.com"),
             "source_cidr": spec.get("source_cidr").and_then(|v| v.as_str()).unwrap_or("0.0.0.0/0"),
             "skip_cert_verify": spec.get("skip_cert_verify").and_then(|v| v.as_bool()).unwrap_or(true),
         }),
         "wireguard" => json!({
             "revision": spec["revision"],
             "listen_port": spec.get("listen_port").and_then(|v| v.as_u64()).unwrap_or(51820),
-            "server_address": spec["server_address"],
-            "peer_address": spec["peer_address"],
+            "server_address": spec.get("server_address").and_then(|v| v.as_str()).unwrap_or("10.203.10.1/24"),
+            "peer_address": spec.get("peer_address").and_then(|v| v.as_str()).unwrap_or(""),
             "source_cidr": spec.get("source_cidr").and_then(|v| v.as_str()).unwrap_or("0.0.0.0/0"),
-            "server_public_key": spec["server_public_key"],
-            "peer_public_key": spec["peer_public_key"],
+            "server_public_key": spec.get("server_public_key").and_then(|v| v.as_str()).unwrap_or(""),
+            "peer_public_key": spec.get("peer_public_key").and_then(|v| v.as_str()).unwrap_or(""),
             "ipv4_egress": spec.get("ipv4_egress").and_then(|v| v.as_bool()).unwrap_or(true),
         }),
         other => return Err(format!("Unsupported protocol for SSH dispatch: {other}")),
     };
 
-    if let Some(creds) = extra_creds {
-        if !creds.devices_digest.is_empty() {
-            if let Some(cfg_obj) = config.as_object_mut() {
-                if protocol == "wireguard" {
-                    if !creds.wg_peers.is_empty() {
-                        cfg_obj.insert("peers".to_string(), json!(creds.wg_peers));
-                        cfg_obj.insert("peers_hash".to_string(), json!(creds.devices_digest));
+    if opts.controller_users.is_none() && opts.controller_peers.is_none() {
+        if let Some(creds) = extra_creds {
+            if !creds.devices_digest.is_empty() {
+                if let Some(cfg_obj) = config.as_object_mut() {
+                    if protocol == "wireguard" {
+                        if !creds.wg_peers.is_empty() {
+                            cfg_obj.insert("peers".to_string(), json!(creds.wg_peers));
+                            cfg_obj.insert("peers_hash".to_string(), json!(creds.devices_digest));
+                        }
+                    } else if !creds.singbox_users.is_empty() {
+                        cfg_obj.insert("users_hash".to_string(), json!(creds.devices_digest));
                     }
-                } else if !creds.singbox_users.is_empty() {
-                    cfg_obj.insert("users_hash".to_string(), json!(creds.devices_digest));
                 }
             }
         }
     }
 
+    let plan_action = plan.get("action").and_then(|v| v.as_str()).unwrap_or("install");
+    let remote_action = if plan_action == "uninstall" { "uninstall" } else { "install" };
     let mut request = json!({
-        "action": plan["action"],
+        "action": remote_action,
         "node_id": spec["node_id"],
         "plan_digest": plan["digest"],
         "baseline": plan["observation"]["guest"],
         "config": config,
     });
-    if let Some(creds) = extra_creds {
+    let req_obj = request.as_object_mut().expect("obj");
+    if let Some(cid) = opts.controller_id.as_deref().filter(|s| !s.is_empty()) {
+        req_obj.insert("controller_id".to_string(), json!(cid));
+    }
+    if let Some(clabel) = opts.controller_label.as_deref().filter(|s| !s.is_empty()) {
+        req_obj.insert("controller_label".to_string(), json!(clabel));
+    }
+    if let Some(cu) = opts.controller_users.as_ref() {
+        req_obj.insert("controller_users".to_string(), json!(cu));
+    } else if let Some(creds) = extra_creds {
         if protocol != "wireguard" && !creds.singbox_users.is_empty() {
-            request
-                .as_object_mut()
-                .expect("obj")
-                .insert("client_users".to_string(), json!(creds.singbox_users));
+            req_obj.insert("client_users".to_string(), json!(creds.singbox_users));
         }
+    }
+    if let Some(cp) = opts.controller_peers.as_ref() {
+        req_obj.insert("controller_peers".to_string(), json!(cp));
+    }
+    if opts.confirm_r3 {
+        req_obj.insert("confirm_r3".to_string(), json!(true));
+    }
+    if opts.rotate_server_key {
+        req_obj.insert("rotate_server_key".to_string(), json!(true));
+    }
+    if opts.force_replace {
+        req_obj.insert("force_replace".to_string(), json!(true));
+    }
+    if !opts.revoke_controllers.is_empty() {
+        req_obj.insert("revoke_controllers".to_string(), json!(opts.revoke_controllers));
+    }
+    if !opts.revoke_credential_ids.is_empty() {
+        req_obj.insert("revoke_credential_ids".to_string(), json!(opts.revoke_credential_ids));
     }
     if let Some(pk) = private_key {
         let encoded = if protocol == "vless-reality" {
@@ -681,17 +883,11 @@ pub async fn mutate_remote(
         } else {
             STANDARD.encode(pk)
         };
-        request
-            .as_object_mut()
-            .expect("obj")
-            .insert("private_key".to_string(), json!(encoded));
+        req_obj.insert("private_key".to_string(), json!(encoded));
     }
     if let Some(cs) = client_secret {
         let s = std::str::from_utf8(cs).map_err(|_| "Client credential is not valid UTF-8.".to_string())?;
-        request
-            .as_object_mut()
-            .expect("obj")
-            .insert("client_secret".to_string(), json!(s));
+        req_obj.insert("client_secret".to_string(), json!(s));
     }
     let expected_impl = plan.get("implementation_digest").and_then(|v| v.as_str());
     dispatch_ssh(spec, request, expected_impl, auth).await
@@ -800,6 +996,11 @@ pub async fn probe_ssh_login(
             {
                 let out_str = String::from_utf8_lossy(&stdout);
                 let has_sudo = out_str.contains("PVM_SUDO_OK");
+                let (discovered, deployments) = if has_sudo {
+                    discover_remote_deployments_on_handle(&mut handle, user).await
+                } else {
+                    (Value::Null, Vec::new())
+                };
                 let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
                 return Ok(json!({
                     "ok": true,
@@ -807,6 +1008,8 @@ pub async fn probe_ssh_login(
                     "has_sudo": has_sudo,
                     "host_key": scanned.0,
                     "fingerprint": scanned.1,
+                    "discovered": discovered,
+                    "deployments": deployments,
                 }));
             }
         }

@@ -124,6 +124,29 @@ export function NodesView({
             >
               {grp}
             </span>
+            {n.remoteDrift?.hasDrift ? (
+              <span
+                className="text-[10px] px-1.5 py-0.5 rounded font-semibold shrink-0"
+                style={{
+                  background: n.remoteDrift.serverKeyChanged
+                    ? "color-mix(in srgb, var(--danger) 14%, transparent)"
+                    : "var(--warn-bg)",
+                  color: n.remoteDrift.serverKeyChanged ? "var(--danger)" : "var(--warn)",
+                }}
+              >
+                {translate(
+                  lang,
+                  n.remoteDrift.serverKeyChanged ? "nodes.badgeKeyChanged" : "nodes.badgeDrift"
+                )}
+              </span>
+            ) : (n.otherControllerCount ?? 0) > 0 ? (
+              <span
+                className="text-[10px] px-1.5 py-0.5 rounded font-medium shrink-0"
+                style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+              >
+                {translate(lang, "nodes.badgeShared")}
+              </span>
+            ) : null}
           </div>
           <div className="text-[11px] flex items-center gap-1.5 whitespace-nowrap min-w-0" style={{ color: "var(--muted-foreground)" }}>
             <FlagIcon code={regMeta.code} />

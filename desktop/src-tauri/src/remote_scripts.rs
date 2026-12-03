@@ -67,7 +67,8 @@ ALL_FILES = (*CORE_FILES, *HY2_TLS_FILES)
 
 SUPPORTED_OS = {("ubuntu", "22.04"), ("ubuntu", "24.04"), ("debian", "12")}
 SUPPORTED_PROTOCOLS = ("vless-reality", "hysteria2")
-SCHEMA = 1
+SCHEMA = 2
+SUPPORTED_SCHEMAS = (1, 2)
 
 _P25519 = (1 << 255) - 19
 _A24 = 121665
@@ -168,6 +169,27 @@ def verify_reality_keypair(private_b64url: str, expected_pub_b64url: str) -> Non
     derived = base64.urlsafe_b64encode(_x25519_public(priv)).decode("ascii").rstrip("=")
     if derived != expected_pub_b64url:
         raise NativeFailure("Reality private key does not match the approved public key.")
+
+
+def derive_reality_public_key(private_b64url: str) -> str:
+    priv = _b64url_decode_32(private_b64url)
+    return base64.urlsafe_b64encode(_x25519_public(priv)).decode("ascii").rstrip("=")
+
+
+def generate_reality_private_key() -> tuple[str, str]:
+    while True:
+        raw = bytearray(os.urandom(32))
+        raw[0] &= 248
+        raw[31] = (raw[31] & 127) | 64
+        if any(raw):
+            priv_bytes = bytes(raw)
+            priv_b64u = base64.urlsafe_b64encode(priv_bytes).decode("ascii").rstrip("=")
+            pub_b64u = base64.urlsafe_b64encode(_x25519_public(priv_bytes)).decode("ascii").rstrip("=")
+            return priv_b64u, pub_b64u
+
+
+def generate_short_id() -> str:
+    return os.urandom(4).hex()
 
 
 def package_version(name: str) -> str | None:
@@ -340,9 +362,14 @@ def desired_config(params: dict) -> dict:
     }
     if proto == "vless-reality":
         pub = params.get("reality_public_key", "")
-        _b64url_decode_32(pub)
+        if not isinstance(pub, str):
+            raise Blocked("Invalid Reality public key.")
+        if pub:
+            _b64url_decode_32(pub)
         short_id = params.get("reality_short_id", "")
-        if not isinstance(short_id, str) or not re.fullmatch(r"[0-9a-fA-F]{2,16}", short_id) or len(short_id) % 2 != 0:
+        if not isinstance(short_id, str):
+            raise Blocked("Invalid Reality short ID.")
+        if short_id and (not re.fullmatch(r"[0-9a-fA-F]{2,16}", short_id) or len(short_id) % 2 != 0):
             raise Blocked("Invalid Reality short ID.")
         flow = params.get("flow", "xtls-rprx-vision")
         if flow not in ("xtls-rprx-vision", ""):
@@ -498,23 +525,81 @@ def render_service_unit(singbox_exe: str) -> bytes:
     ).encode("ascii")
 
 
+def normalize_controllers(raw_controllers) -> dict:
+    if not isinstance(raw_controllers, dict):
+        return {}
+    normalized: dict = {}
+    for cid in sorted(raw_controllers.keys()):
+        if not isinstance(cid, str) or not cid:
+            continue
+        meta = raw_controllers.get(cid)
+        if not isinstance(meta, dict):
+            continue
+        creds_raw = meta.get("credentials")
+        creds: list[dict] = []
+        if isinstance(creds_raw, list):
+            for c in creds_raw:
+                if not isinstance(c, dict):
+                    continue
+                cred_id = str(c.get("id", "")).strip()
+                if not cred_id:
+                    continue
+                creds.append(
+                    {
+                        "id": cred_id,
+                        "name": str(c.get("name", cred_id)),
+                        "kind": str(c.get("kind", "device")),
+                    }
+                )
+        creds.sort(key=lambda item: item["id"])
+        updated_at = meta.get("updated_at", 0)
+        normalized[cid] = {
+            "label": str(meta.get("label") or cid),
+            "node_id": str(meta.get("node_id") or ""),
+            "updated_at": int(updated_at) if isinstance(updated_at, (int, float)) else 0,
+            "credentials": creds,
+        }
+    return normalized
+
+
+def controllers_users_hash(controllers: dict) -> str:
+    summary = [
+        {
+            "controller_id": cid,
+            "credentials": [c["id"] for c in meta.get("credentials", [])],
+        }
+        for cid, meta in sorted(controllers.items())
+        if meta.get("credentials")
+    ]
+    return snapshot_hash(summary)
+
+
 def observed_owner(expected_node: str):
     if not os.path.lexists(OWNER_PATH):
         return None
     data = json.loads(read_owned(OWNER_PATH, 0o600))
     owner_node = data.get("node_id") if isinstance(data, dict) else None
-    if not isinstance(data, dict) or not isinstance(owner_node, str) or not owner_node or data.get("schema") != SCHEMA:
+    owner_schema = data.get("schema") if isinstance(data, dict) else None
+    if (
+        not isinstance(data, dict)
+        or not isinstance(owner_node, str)
+        or not owner_node
+        or owner_schema not in SUPPORTED_SCHEMAS
+    ):
         raise Blocked("The sing-box node ownership file is corrupted or has an unsupported schema.")
     desired = desired_config(data["config"])
     singbox_exe = data.get("singbox_bin")
     if not isinstance(singbox_exe, str) or not singbox_exe:
         raise Blocked("Ownership file is missing sing-box binary path.")
+    controllers = normalize_controllers(data.get("controllers")) if owner_schema == 2 else {}
     return {
+        "schema": owner_schema,
         "node_id": owner_node,
         "config": desired,
         "singbox_bin": singbox_exe,
         "plan_digest": data["plan_digest"],
         "table": data["table"],
+        "controllers": controllers,
     }
 
 
@@ -529,6 +614,15 @@ def validate_owned_files(owner: dict) -> bool:
             return False
     except Exception:
         return False
+
+    if owner.get("schema", 1) == 2:
+        controllers = owner.get("controllers") or {}
+        expected_ids = sorted(
+            c["id"] for meta in controllers.values() for c in meta.get("credentials", [])
+        )
+        actual_ids = sorted(str(u.get("name", "")) for u in users)
+        if not expected_ids or expected_ids != actual_ids:
+            return False
 
     is_default_single = len(users) == 1 and users[0].get("name") == "pvm-default" and not desired.get("users_hash")
 
@@ -545,6 +639,8 @@ def validate_owned_files(owner: dict) -> bool:
         except (KeyError, IndexError, TypeError, Blocked):
             return False
         try:
+            if not desired.get("reality_public_key"):
+                return False
             verify_reality_keypair(priv, desired["reality_public_key"])
         except NativeFailure:
             return False
@@ -582,20 +678,22 @@ def observe(node_id: str, listen_port: int = 443, protocol: str = "vless-reality
     sb_bin = find_singbox_binary()
     sb_ver = singbox_version(sb_bin)
     openssl_ver = package_version("openssl")
-    l4_flag = "-ltn" if protocol == "vless-reality" else "-lun"
-    port_listening = bool(run(SS, "-H", l4_flag, f"sport = :{listen_port}").strip())
 
     files = [str(p) for p in ALL_FILES if os.path.lexists(p)]
     pending = os.path.lexists(PENDING_PATH)
     owner = observed_owner(node_id)
-    expected_count = len(ALL_FILES) if (owner and owner["config"]["protocol"] == "hysteria2") else len(CORE_FILES)
+    eff_protocol = owner["config"]["protocol"] if owner else protocol
+    eff_port = owner["config"]["listen_port"] if owner else listen_port
+    l4_flag = "-ltn" if eff_protocol == "vless-reality" else "-lun"
+    port_listening = bool(run(SS, "-H", l4_flag, f"sport = :{eff_port}").strip())
+    expected_count = len(ALL_FILES) if (owner and eff_protocol == "hysteria2") else len(CORE_FILES)
     valid_owner = owner is not None and not pending and len(files) == expected_count and validate_owned_files(owner)
     units = {name: unit_state(name) for name in (SERVICE_NAME, FIREWALL_SERVICE)}
 
     return {
         "schema": SCHEMA,
         "node_id": node_id,
-        "protocol": protocol,
+        "protocol": eff_protocol,
         "machine_id": host_id,
         "os_id": release.get("ID", ""),
         "os_version": release.get("VERSION_ID", ""),
@@ -804,25 +902,59 @@ def generate_hy2_self_signed_cert(sni: str) -> None:
     os.chmod(HY2_CERT_PATH, 0o644)
 
 
+def _other_active_controllers(owner: dict | None, current_controller_id: str | None) -> list[str]:
+    if not isinstance(owner, dict):
+        return []
+    if owner.get("schema", 1) == 1:
+        # In schema 1, an existing deployment belongs to another controller unless no controller_id was specified.
+        return ["legacy"] if current_controller_id else []
+    controllers = owner.get("controllers") or {}
+    return [
+        cid
+        for cid, meta in controllers.items()
+        if cid != current_controller_id and isinstance(meta, dict) and meta.get("credentials")
+    ]
+
+
 def apply_install(request: dict, observation: dict) -> str:
     desired = desired_config(request["config"])
     proto = desired["protocol"]
     private_key = request.get("private_key")
     client_secret = request.get("client_secret")
     raw_users = request.get("client_users")
-    client_users: list[dict] | None = None
-    if isinstance(raw_users, list) and raw_users:
-        client_users = []
-        for item in raw_users:
-            if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"]:
-                raise Blocked("Invalid client_users entry.")
-            client_users.append(item)
+    controller_id = request.get("controller_id")
+    if controller_id is not None and (not isinstance(controller_id, str) or not controller_id.strip()):
+        raise Blocked("Invalid controller_id.")
+    controller_id = controller_id.strip() if isinstance(controller_id, str) else None
+    controller_label = request.get("controller_label")
+    controller_label = controller_label.strip() if isinstance(controller_label, str) and controller_label.strip() else (controller_id or "Desktop")
+    raw_controller_users = request.get("controller_users")
+    rotate_server_key = bool(request.get("rotate_server_key", False))
+    force_replace = bool(request.get("force_replace", False))
+    confirm_r3 = bool(request.get("confirm_r3", False))
+    revoke_controllers = [str(c) for c in (request.get("revoke_controllers") or []) if isinstance(c, str) and c]
+    revoke_credential_ids = [str(c) for c in (request.get("revoke_credential_ids") or []) if isinstance(c, str) and c]
 
-    if proto == "vless-reality":
-        if not isinstance(private_key, str):
-            raise Blocked("VLESS+Reality install requires private_key.")
-        if client_users:
-            for item in client_users:
+    controller_users: list[dict] | None = None
+    if isinstance(raw_controller_users, list):
+        controller_users = []
+        seen_cids: set[str] = set()
+        for item in raw_controller_users:
+            if not isinstance(item, dict):
+                raise Blocked("Invalid controller_users entry.")
+            cid_item = item.get("id")
+            if not isinstance(cid_item, str) or not cid_item.strip():
+                raise Blocked("Invalid controller_users entry id.")
+            cid_item = cid_item.strip()
+            if cid_item in seen_cids:
+                raise Blocked("Duplicate credential id in controller_users.")
+            seen_cids.add(cid_item)
+            cname = str(item.get("name") or cid_item).strip() or cid_item
+            ckind = str(item.get("kind") or "device").strip()
+            if ckind not in ("controller", "device", "legacy"):
+                ckind = "device"
+            entry: dict = {"id": cid_item, "name": cname, "kind": ckind}
+            if proto == "vless-reality":
                 u = item.get("uuid")
                 if not isinstance(u, str):
                     raise Blocked("Invalid VLESS device UUID.")
@@ -830,36 +962,300 @@ def apply_install(request: dict, observation: dict) -> str:
                     uuid.UUID(u)
                 except ValueError as err:
                     raise Blocked("Invalid VLESS device UUID.") from err
-        else:
-            if not isinstance(client_secret, str):
-                raise Blocked("VLESS+Reality install requires client_secret UUID.")
-            try:
-                uuid.UUID(client_secret)
-            except ValueError as err:
-                raise Blocked("Invalid VLESS client UUID.") from err
-        verify_reality_keypair(private_key, desired["reality_public_key"])
-    elif proto == "hysteria2":
-        if client_users:
-            for item in client_users:
+                entry["uuid"] = u
+            elif proto == "hysteria2":
                 pw = item.get("password")
                 if not isinstance(pw, str) or not pw:
                     raise Blocked("Invalid Hysteria2 device password.")
-        elif not isinstance(client_secret, str) or not client_secret:
-            raise Blocked("Hysteria2 install requires client_secret password.")
+                entry["password"] = pw
+            controller_users.append(entry)
 
+    client_users: list[dict] | None = None
+    if controller_users is None and isinstance(raw_users, list) and raw_users:
+        client_users = []
+        for item in raw_users:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"]:
+                raise Blocked("Invalid client_users entry.")
+            client_users.append(item)
+
+    if controller_users is None:
+        if proto == "vless-reality":
+            if client_users:
+                for item in client_users:
+                    u = item.get("uuid")
+                    if not isinstance(u, str):
+                        raise Blocked("Invalid VLESS device UUID.")
+                    try:
+                        uuid.UUID(u)
+                    except ValueError as err:
+                        raise Blocked("Invalid VLESS device UUID.") from err
+            else:
+                if not isinstance(client_secret, str):
+                    raise Blocked("VLESS+Reality install requires client_secret UUID.")
+                try:
+                    uuid.UUID(client_secret)
+                except ValueError as err:
+                    raise Blocked("Invalid VLESS client UUID.") from err
+            if isinstance(private_key, str) and private_key and desired["reality_public_key"]:
+                verify_reality_keypair(private_key, desired["reality_public_key"])
+        elif proto == "hysteria2":
+            if client_users:
+                for item in client_users:
+                    pw = item.get("password")
+                    if not isinstance(pw, str) or not pw:
+                        raise Blocked("Invalid Hysteria2 device password.")
+            elif not isinstance(client_secret, str) or not client_secret:
+                raise Blocked("Hysteria2 install requires client_secret password.")
+
+    existing_proto: str | None = None
+    existing_reality_priv: str | None = None
+    existing_short_id: str | None = None
+    existing_users_by_id: dict[str, dict] = {}
+    existing_users_order: list[dict] = []
+    existing_hy2_key_bytes: bytes | None = None
+    existing_hy2_cert_bytes: bytes | None = None
+    existing_sni: str | None = None
+    existing_controllers: dict = {}
+
+    owner = observation.get("owner")
+    if isinstance(owner, dict):
+        existing_sni = owner.get("config", {}).get("sni")
+    if os.path.lexists(CONFIG_PATH) and not force_replace:
+        try:
+            parsed_cfg = json.loads(read_owned(CONFIG_PATH, 0o600).decode("utf-8"))
+            inb = parsed_cfg["inbounds"][0]
+            inb_type = inb.get("type")
+            existing_proto = "vless-reality" if inb_type == "vless" else "hysteria2" if inb_type == "hysteria2" else None
+            if existing_proto == "vless-reality":
+                existing_reality_priv = inb.get("tls", {}).get("reality", {}).get("private_key")
+                sids = inb.get("tls", {}).get("reality", {}).get("short_id") or []
+                if isinstance(sids, list) and sids and isinstance(sids[0], str):
+                    existing_short_id = sids[0]
+            for u in inb.get("users") or []:
+                if isinstance(u, dict) and isinstance(u.get("name"), str) and u["name"]:
+                    existing_users_by_id[u["name"]] = u
+                    existing_users_order.append(u)
+        except Exception as err:
+            raise Blocked("Existing sing-box config could not be read for safe merge.") from err
+        if os.path.lexists(HY2_KEY_PATH) and os.path.lexists(HY2_CERT_PATH):
+            existing_hy2_key_bytes = read_owned(HY2_KEY_PATH, 0o600)
+            existing_hy2_cert_bytes = read_owned(HY2_CERT_PATH, 0o644)
+
+    if not force_replace:
+        if isinstance(owner, dict) and owner.get("schema") == 2:
+            existing_controllers = json.loads(json.dumps(owner.get("controllers") or {}))
+        elif existing_users_order:
+            legacy_node_id = owner.get("node_id") if isinstance(owner, dict) else request["node_id"]
+            existing_controllers = {
+                "legacy": {
+                    "label": "Legacy",
+                    "node_id": legacy_node_id,
+                    "updated_at": 0,
+                    "credentials": [
+                        {"id": u["name"], "name": u["name"], "kind": "legacy"}
+                        for u in existing_users_order
+                    ],
+                }
+            }
+
+    other_controllers = _other_active_controllers(
+        {"schema": 2, "controllers": existing_controllers} if existing_controllers else owner,
+        controller_id,
+    )
+    proto_changed = existing_proto is not None and existing_proto != proto
+    is_destructive = (
+        force_replace
+        or proto_changed
+        or rotate_server_key
+        or bool(revoke_controllers)
+        or bool(revoke_credential_ids)
+    )
+    if is_destructive and other_controllers and not confirm_r3:
+        raise Blocked("Other controllers are active on this VPS; explicit R3 confirmation is required.")
+
+    # Resolve server identity material (prefer preserving existing VPS key unless rotating/replacing)
+    effective_private_key: str | None = None
+    preserve_hy2_tls = False
+    if proto == "vless-reality":
+        if not force_replace and not proto_changed and not rotate_server_key and existing_reality_priv:
+            effective_private_key = existing_reality_priv
+            derived_pub = derive_reality_public_key(effective_private_key)
+            if desired["reality_public_key"] and desired["reality_public_key"] != derived_pub:
+                raise Blocked("Remote Reality public key differs from local pinned key; sync or confirm key change first.")
+            desired["reality_public_key"] = derived_pub
+            if not desired["reality_short_id"]:
+                desired["reality_short_id"] = existing_short_id or generate_short_id()
+        else:
+            if isinstance(private_key, str) and private_key:
+                effective_private_key = private_key
+                derived_pub = derive_reality_public_key(effective_private_key)
+                if desired["reality_public_key"]:
+                    verify_reality_keypair(effective_private_key, desired["reality_public_key"])
+                else:
+                    desired["reality_public_key"] = derived_pub
+            else:
+                effective_private_key, derived_pub = generate_reality_private_key()
+                desired["reality_public_key"] = derived_pub
+            if not desired["reality_short_id"]:
+                desired["reality_short_id"] = generate_short_id()
+    elif proto == "hysteria2":
+        if (
+            not force_replace
+            and not proto_changed
+            and not rotate_server_key
+            and existing_hy2_key_bytes
+            and existing_hy2_cert_bytes
+            and existing_sni == desired["sni"]
+        ):
+            preserve_hy2_tls = True
+
+    # Merge controller partitions & build final sing-box users
+    merged_controllers: dict = {}
+    merged_users: list[dict] = []
+    if controller_users is not None:
+        eff_cid = controller_id or "default"
+        if force_replace or proto_changed:
+            merged_controllers = {}
+            merged_secrets: dict[str, dict] = {}
+        else:
+            merged_controllers = json.loads(json.dumps(existing_controllers))
+            merged_secrets = dict(existing_users_by_id)
+            for rcid in revoke_controllers:
+                removed = merged_controllers.pop(rcid, None)
+                if isinstance(removed, dict):
+                    for c in removed.get("credentials") or []:
+                        merged_secrets.pop(c.get("id", ""), None)
+            if revoke_credential_ids:
+                revoke_set = set(revoke_credential_ids)
+                for cid_k in list(merged_controllers.keys()):
+                    creds_list = merged_controllers[cid_k].get("credentials") or []
+                    kept = [c for c in creds_list if c.get("id") not in revoke_set]
+                    for c in creds_list:
+                        if c.get("id") in revoke_set:
+                            merged_secrets.pop(c.get("id", ""), None)
+                    if kept:
+                        merged_controllers[cid_k]["credentials"] = kept
+                    else:
+                        merged_controllers.pop(cid_k, None)
+
+        # Claim matching credentials out of legacy partition on schema 1 -> 2 upgrade
+        if "legacy" in merged_controllers and controller_users:
+            incoming_ids = {item["id"] for item in controller_users}
+            incoming_secrets = {
+                item["uuid"] if proto == "vless-reality" else item["password"]
+                for item in controller_users
+            }
+            kept_legacy = []
+            for leg_c in merged_controllers["legacy"].get("credentials") or []:
+                lid = leg_c.get("id", "")
+                luser = merged_secrets.get(lid) or {}
+                lsec = luser.get("uuid") if proto == "vless-reality" else luser.get("password")
+                if lid in incoming_ids or (lsec and lsec in incoming_secrets):
+                    merged_secrets.pop(lid, None)
+                else:
+                    kept_legacy.append(leg_c)
+            if kept_legacy:
+                merged_controllers["legacy"]["credentials"] = kept_legacy
+            else:
+                merged_controllers.pop("legacy", None)
+
+        # Remove previous credentials owned by this controller before writing updated list
+        prev_self = merged_controllers.pop(eff_cid, None)
+        if isinstance(prev_self, dict):
+            for c in prev_self.get("credentials") or []:
+                merged_secrets.pop(c.get("id", ""), None)
+
+        if controller_users:
+            pub_creds = []
+            for item in controller_users:
+                pub_creds.append({"id": item["id"], "name": item["name"], "kind": item["kind"]})
+                u_doc = {"name": item["id"]}
+                if proto == "vless-reality":
+                    u_doc["uuid"] = item["uuid"]
+                    if desired.get("flow"):
+                        u_doc["flow"] = desired["flow"]
+                else:
+                    u_doc["password"] = item["password"]
+                merged_secrets[item["id"]] = u_doc
+            merged_controllers[eff_cid] = {
+                "label": controller_label,
+                "node_id": request["node_id"],
+                "updated_at": int(time.time()),
+                "credentials": sorted(pub_creds, key=lambda c: c["id"]),
+            }
+
+        merged_controllers = normalize_controllers(merged_controllers)
+        all_cred_ids = sorted(
+            c["id"]
+            for meta in merged_controllers.values()
+            for c in meta.get("credentials", [])
+        )
+        if not all_cred_ids:
+            raise Blocked("At least one active credential must remain on the VPS; use uninstall to remove service.")
+        for cid_item in all_cred_ids:
+            u_doc = dict(merged_secrets[cid_item])
+            if proto == "vless-reality":
+                if desired.get("flow"):
+                    u_doc["flow"] = desired["flow"]
+                else:
+                    u_doc.pop("flow", None)
+            merged_users.append(u_doc)
+        desired["users_hash"] = controllers_users_hash(merged_controllers)
+    else:
+        # Backward-compatible path when controller_users is omitted
+        if client_users:
+            merged_users = client_users
+            legacy_creds = [{"id": str(u["name"]), "name": str(u["name"]), "kind": "legacy"} for u in client_users]
+        else:
+            u_doc = {"name": "pvm-default"}
+            if proto == "vless-reality":
+                u_doc["uuid"] = client_secret
+                if desired.get("flow"):
+                    u_doc["flow"] = desired["flow"]
+            else:
+                u_doc["password"] = client_secret
+            merged_users = [u_doc]
+            legacy_creds = [{"id": "pvm-default", "name": "pvm-default", "kind": "legacy"}]
+        cid_key = controller_id or "legacy"
+        merged_controllers = normalize_controllers(
+            {
+                cid_key: {
+                    "label": controller_label if controller_id else "Legacy",
+                    "node_id": request["node_id"],
+                    "updated_at": int(time.time()) if controller_id else 0,
+                    "credentials": legacy_creds,
+                }
+            }
+        )
+
+    backup_files: list[tuple[Path, bytes, int]] = []
     transitioning = False
     if observation["owner"] is not None or observation["pending"]:
         same_owner = observation["owner"] is not None and observation["owner"].get("node_id") == request["node_id"]
         if (
             same_owner
+            and observation["owner"].get("schema") == SCHEMA
             and not observation["pending"]
+            and not rotate_server_key
+            and not force_replace
+            and not revoke_controllers
+            and not revoke_credential_ids
             and observation["managed_files_valid"]
             and observation["dedicated_table"] == observation["owner"]["table"]
             and runtime_is_current(observation, observation["owner"]["config"])
             and observation["owner"]["config"] == desired
+            and (
+                not controller_id
+                or (observation["owner"].get("controllers", {}).get(controller_id, {}).get("credentials")
+                    == merged_controllers.get(controller_id, {}).get("credentials"))
+            )
         ):
             return "applied"
         transitioning = True
+        for bpath in (*ALL_FILES, OWNER_PATH):
+            if os.path.lexists(bpath):
+                info = bpath.lstat()
+                backup_files.append((bpath, bpath.read_bytes(), stat.S_IMODE(info.st_mode)))
         write_pending(request, observation, overwrite=bool(observation["pending"]))
         stop_services()
         for path in reversed(ALL_FILES):
@@ -869,7 +1265,7 @@ def apply_install(request: dict, observation: dict) -> str:
         ensure_fresh(observation)
         write_pending(request, observation)
 
-    sb_exe = ensure_singbox_installed(observation, need_openssl=(proto == "hysteria2"))
+    sb_exe = ensure_singbox_installed(observation, need_openssl=(proto == "hysteria2" and not preserve_hy2_tls))
 
     written: list[Path] = []
     started = False
@@ -878,19 +1274,29 @@ def apply_install(request: dict, observation: dict) -> str:
         if proto == "hysteria2":
             if os.path.lexists(HY2_KEY_PATH) or os.path.lexists(HY2_CERT_PATH):
                 raise Blocked("Existing Hysteria2 TLS material appeared after observation.")
-            generate_hy2_self_signed_cert(desired["sni"])
+            if preserve_hy2_tls and existing_hy2_key_bytes and existing_hy2_cert_bytes:
+                save(HY2_KEY_PATH, existing_hy2_key_bytes, 0o600)
+                save(HY2_CERT_PATH, existing_hy2_cert_bytes, 0o644)
+            else:
+                generate_hy2_self_signed_cert(desired["sni"])
             written.extend([HY2_KEY_PATH, HY2_CERT_PATH])
 
-        cfg_bytes = (
-            render_singbox_config(
+        if controller_users is not None or client_users is not None:
+            cfg_bytes = render_singbox_config(
                 desired,
-                reality_private_key=private_key,
-                uuid_str=client_secret,
-                client_users=client_users,
+                reality_private_key=effective_private_key,
+                client_users=merged_users,
             )
-            if proto == "vless-reality"
-            else render_singbox_config(desired, password=client_secret, client_users=client_users)
-        )
+        else:
+            cfg_bytes = (
+                render_singbox_config(
+                    desired,
+                    reality_private_key=effective_private_key,
+                    uuid_str=client_secret,
+                )
+                if proto == "vless-reality"
+                else render_singbox_config(desired, password=client_secret)
+            )
         targets = [
             (RULESET_PATH, render_rules(desired), 0o600),
             (FIREWALL_UNIT, render_firewall_unit(), 0o644),
@@ -913,6 +1319,15 @@ def apply_install(request: dict, observation: dict) -> str:
             stop_services()
         for path in reversed(written):
             erase(path)
+        if transitioning and backup_files:
+            for bpath, bdata, bmode in backup_files:
+                save(bpath, bdata, bmode, overwrite=True)
+            run(SYSTEMCTL, "daemon-reload")
+            try:
+                run(SYSTEMCTL, "enable", "--now", SERVICE_NAME, timeout=40)
+            except NativeFailure:
+                pass
+            raise Blocked("In-place sing-box update failed; previous configuration restored and pending state preserved.") from None
         if written:
             run(SYSTEMCTL, "daemon-reload")
         if transitioning:
@@ -939,6 +1354,7 @@ def apply_install(request: dict, observation: dict) -> str:
                 "config": desired,
                 "plan_digest": request["plan_digest"],
                 "table": actual["dedicated_table"],
+                "controllers": merged_controllers,
             }
         ),
         0o600,
@@ -952,6 +1368,10 @@ def apply_uninstall(request: dict, observation: dict) -> str:
     if observation["owner"] is None and not observation["pending"]:
         ensure_fresh(observation)
         return "applied"
+    controller_id = request.get("controller_id")
+    other_controllers = _other_active_controllers(observation.get("owner"), controller_id)
+    if other_controllers and not request.get("confirm_r3"):
+        raise Blocked("Other controllers are active on this VPS; explicit R3 confirmation is required to uninstall.")
     owner_cfg = (observation["owner"] or {}).get("config") or request.get("config") or {}
     listen_port = int(owner_cfg.get("listen_port", 443))
     proto = owner_cfg.get("protocol", "vless-reality")
@@ -1039,6 +1459,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -1066,7 +1487,8 @@ ALL_FILES = (*FILES, SYSCTL_CONF)
 FORWARDING = Path("/proc/sys/net/ipv4/ip_forward")
 MACHINE_ID = Path("/etc/machine-id")
 SUPPORTED_OS = {("ubuntu", "22.04"), ("ubuntu", "24.04"), ("debian", "12")}
-SCHEMA = 1
+SCHEMA = 2
+SUPPORTED_SCHEMAS = (1, 2)
 
 UNIT_CONTENT = f"""[Unit]
 Description=Personal VPN Manager WireGuard isolation rules
@@ -1208,7 +1630,6 @@ def effective_peers(desired: dict) -> list[dict]:
 def desired_config(params: dict) -> dict:
     try:
         server = ipaddress.IPv4Interface(params["server_address"])
-        peer = ipaddress.IPv4Interface(params["peer_address"])
         source = ipaddress.IPv4Network(params["source_cidr"], strict=True)
     except (KeyError, TypeError, ValueError) as error:
         raise Blocked("Node requires valid IPv4 prefixes.") from error
@@ -1217,14 +1638,9 @@ def desired_config(params: dict) -> dict:
         raise Blocked("Invalid WireGuard listen port.")
     if (
         str(server) != params["server_address"]
-        or str(peer) != params["peer_address"]
         or str(source) != params["source_cidr"]
         or source.prefixlen not in (0, 32)
         or (source.prefixlen == 0 and str(source) != "0.0.0.0/0")
-        or peer.network.prefixlen != 32
-        or peer.ip == server.ip
-        or peer.ip not in server.network
-        or peer.ip in (server.network.network_address, server.network.broadcast_address)
         or server.ip in (server.network.network_address, server.network.broadcast_address)
         or not any(
             server.network.subnet_of(ipaddress.IPv4Network(private_range))
@@ -1233,10 +1649,40 @@ def desired_config(params: dict) -> dict:
         or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", params["revision"])
     ):
         raise Blocked("Node requires distinct addresses within a private IPv4 subnet.")
-    key_bytes(params["peer_public_key"])
-    key_bytes(params["server_public_key"])
-    if params["peer_public_key"] == params["server_public_key"]:
-        raise Blocked("The server and peer must have different public keys.")
+
+    peer_addr_raw = params.get("peer_address") or ""
+    if peer_addr_raw:
+        try:
+            peer = ipaddress.IPv4Interface(peer_addr_raw)
+        except (TypeError, ValueError) as error:
+            raise Blocked("Node requires valid IPv4 peer prefix.") from error
+        if (
+            str(peer) != peer_addr_raw
+            or peer.network.prefixlen != 32
+            or peer.ip == server.ip
+            or peer.ip not in server.network
+            or peer.ip in (server.network.network_address, server.network.broadcast_address)
+        ):
+            raise Blocked("Node requires distinct addresses within a private IPv4 subnet.")
+
+    srv_pub = params.get("server_public_key") or ""
+    if not isinstance(srv_pub, str):
+        raise Blocked("Invalid server_public_key.")
+    if srv_pub:
+        key_bytes(srv_pub)
+
+    peer_pub = params.get("peer_public_key") or ""
+    if not isinstance(peer_pub, str):
+        raise Blocked("Invalid peer_public_key.")
+    if peer_pub:
+        key_bytes(peer_pub)
+        if srv_pub and peer_pub == srv_pub:
+            raise Blocked("The server and peer must have different public keys.")
+
+    if (not peer_addr_raw or not peer_pub) and not params.get("peers"):
+        # Allowed only when controller_peers is supplied to apply_install (resolved before final desired)
+        pass
+
     ipv4_egress = params.get("ipv4_egress", False)
     if type(ipv4_egress) is not bool:
         raise Blocked("ipv4_egress must be a boolean.")
@@ -1244,10 +1690,10 @@ def desired_config(params: dict) -> dict:
         "revision": params["revision"],
         "listen_port": listen_port,
         "server_address": params["server_address"],
-        "peer_address": params["peer_address"],
+        "peer_address": peer_addr_raw,
         "source_cidr": params["source_cidr"],
-        "server_public_key": params["server_public_key"],
-        "peer_public_key": params["peer_public_key"],
+        "server_public_key": srv_pub,
+        "peer_public_key": peer_pub,
         "ipv4_egress": ipv4_egress,
     }
     raw_peers = params.get("peers")
@@ -1261,7 +1707,7 @@ def desired_config(params: dict) -> dict:
             pk = entry.get("public_key", "")
             ip_raw = entry.get("allowed_ips", "")
             key_bytes(pk)
-            if pk == params["server_public_key"] or pk in seen_keys:
+            if (srv_pub and pk == srv_pub) or pk in seen_keys:
                 raise Blocked("Duplicate or conflicting peer public key.")
             try:
                 p_iface = ipaddress.IPv4Interface(ip_raw)
@@ -1381,33 +1827,114 @@ def read_owned(path: Path, mode: int) -> bytes:
     return path.read_bytes()
 
 
+def normalize_controllers(raw_controllers) -> dict:
+    if not isinstance(raw_controllers, dict):
+        return {}
+    normalized: dict = {}
+    for cid in sorted(raw_controllers.keys()):
+        if not isinstance(cid, str) or not cid:
+            continue
+        meta = raw_controllers.get(cid)
+        if not isinstance(meta, dict):
+            continue
+        creds_raw = meta.get("credentials")
+        creds: list[dict] = []
+        if isinstance(creds_raw, list):
+            for c in creds_raw:
+                if not isinstance(c, dict):
+                    continue
+                cred_id = str(c.get("id", "")).strip()
+                pk = str(c.get("public_key", "")).strip()
+                aip = str(c.get("allowed_ips", "")).strip()
+                if not cred_id or not pk or not aip:
+                    continue
+                creds.append(
+                    {
+                        "id": cred_id,
+                        "name": str(c.get("name", cred_id)),
+                        "kind": str(c.get("kind", "device")),
+                        "public_key": pk,
+                        "allowed_ips": aip,
+                    }
+                )
+        creds.sort(key=lambda item: item["id"])
+        updated_at = meta.get("updated_at", 0)
+        normalized[cid] = {
+            "label": str(meta.get("label") or cid),
+            "node_id": str(meta.get("node_id") or ""),
+            "updated_at": int(updated_at) if isinstance(updated_at, (int, float)) else 0,
+            "credentials": creds,
+        }
+    return normalized
+
+
+def controllers_peers_hash(controllers: dict) -> str:
+    summary = [
+        {
+            "controller_id": cid,
+            "credentials": [
+                {
+                    "id": c["id"],
+                    "public_key": c["public_key"],
+                    "allowed_ips": c["allowed_ips"],
+                }
+                for c in meta.get("credentials", [])
+            ],
+        }
+        for cid, meta in sorted(controllers.items())
+        if meta.get("credentials")
+    ]
+    return snapshot_hash(summary)
+
+
 def observed_owner(expected_node: str):
     if not os.path.lexists(OWNER):
         return None
     data = json.loads(read_owned(OWNER, 0o600))
     owner_node = data.get("node_id") if isinstance(data, dict) else None
-    if not isinstance(data, dict) or not isinstance(owner_node, str) or not owner_node or data.get("schema") != SCHEMA:
+    owner_schema = data.get("schema") if isinstance(data, dict) else None
+    if (
+        not isinstance(data, dict)
+        or not isinstance(owner_node, str)
+        or not owner_node
+        or owner_schema not in SUPPORTED_SCHEMAS
+    ):
         raise Blocked("The node ownership file is corrupted or has an unsupported schema.")
     desired = desired_config(data["config"])
     egress_if = data.get("egress_interface")
     if not isinstance(egress_if, str) or not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,15}", egress_if):
         raise Blocked("The node ownership file has an invalid egress interface.")
+    controllers = normalize_controllers(data.get("controllers")) if owner_schema == 2 else {}
     return {
+        "schema": owner_schema,
         "node_id": owner_node,
         "config": desired,
         "egress_interface": egress_if,
         "plan_digest": data["plan_digest"],
         "table": data["table"],
+        "controllers": controllers,
     }
 
 
 def validate_owned_files(owner: dict) -> bool:
     desired = owner["config"]
+    if not desired.get("server_public_key"):
+        return False
     config = read_owned(WIREGUARD, 0o600)
     match = re.search(rb"^PrivateKey = ([A-Za-z0-9+/]{43}=)$", config, re.MULTILINE)
     if match is None:
         return False
     private_key = match.group(1).decode("ascii")
+    if owner.get("schema", 1) == 2:
+        controllers = owner.get("controllers") or {}
+        expected_pairs = sorted(
+            (c["public_key"], c["allowed_ips"])
+            for meta in controllers.values()
+            for c in meta.get("credentials", [])
+        )
+        actual_pairs = sorted((p["public_key"], p["allowed_ips"]) for p in effective_peers(desired))
+        if not expected_pairs or expected_pairs != actual_pairs:
+            return False
     return (
         config == render_config(desired, private_key)
         and run(WG, "pubkey", stdin=private_key + "\n").strip() == desired["server_public_key"]
@@ -1442,6 +1969,7 @@ def observe(node_id: str, listen_port: int = 51820) -> dict:
     files = [str(path) for path in ALL_FILES if os.path.lexists(path)]
     pending = os.path.lexists(PENDING)
     owner = observed_owner(node_id)
+    eff_port = owner["config"]["listen_port"] if owner else listen_port
     expected_files = len(ALL_FILES) if (owner and owner["config"]["ipv4_egress"]) else len(FILES)
     valid_owner = (
         owner is not None and not pending and len(files) == expected_files and validate_owned_files(owner)
@@ -1482,7 +2010,7 @@ def observe(node_id: str, listen_port: int = 51820) -> dict:
         "wg0_peers": wg_peers,
         "wg0_listen_port": wg_port,
         "wg0_addresses": sorted(wg_addrs),
-        "udp_port_listening": bool(run("/usr/bin/ss", "-H", "-lun", f"sport = :{listen_port}").strip()),
+        "udp_port_listening": bool(run("/usr/bin/ss", "-H", "-lun", f"sport = :{eff_port}").strip()),
         "nft_ruleset": ruleset,
         "dedicated_table": dedicated,
         "units": units,
@@ -1493,13 +2021,13 @@ def observe(node_id: str, listen_port: int = 51820) -> dict:
     }
 
 
-def ensure_environment(observation: dict):
+def ensure_environment(observation: dict, *, allow_reconcile_pending: bool = False):
     if (
         (observation["os_id"], observation["os_version"]) not in SUPPORTED_OS
         or not observation["wireguard_module"]
     ):
         raise Blocked("Host OS is outside the supported Ubuntu 22.04/24.04 or Debian 12 WireGuard baseline.")
-    if observation["pending"]:
+    if observation["pending"] and not allow_reconcile_pending:
         raise Blocked("A previous operation is pending. Reconcile manually before writing.")
 
 
@@ -1570,8 +2098,8 @@ def verify_key(desired: dict, private_key: str):
 
 
 def stop_services():
-    run(SYSTEMCTL, "disable", "--now", WG_SERVICE, timeout=40)
-    run(SYSTEMCTL, "stop", FIREWALL_SERVICE, timeout=40)
+    run(SYSTEMCTL, "disable", "--now", WG_SERVICE, timeout=40, codes=(0, 1))
+    run(SYSTEMCTL, "stop", FIREWALL_SERVICE, timeout=40, codes=(0, 1, 5))
     if nft_observation()[1] is not None:
         raise Blocked("Dedicated firewall table is still present after stop.")
 
@@ -1592,25 +2120,293 @@ def write_pending(request: dict, observation: dict):
     )
 
 
+def _other_active_controllers(owner: dict | None, current_controller_id: str | None) -> list[str]:
+    if not isinstance(owner, dict):
+        return []
+    if owner.get("schema", 1) == 1:
+        return ["legacy"] if current_controller_id else []
+    controllers = owner.get("controllers") or {}
+    return [
+        cid
+        for cid, meta in controllers.items()
+        if cid != current_controller_id and isinstance(meta, dict) and meta.get("credentials")
+    ]
+
+
+def _parse_existing_wg_conf(raw: bytes) -> tuple[str | None, list[dict]]:
+    text = raw.decode("ascii", errors="strict")
+    priv_match = re.search(r"^PrivateKey\s*=\s*([A-Za-z0-9+/]{43}=)\s*$", text, re.MULTILINE)
+    priv = priv_match.group(1) if priv_match else None
+    peers: list[dict] = []
+    cur_pk = ""
+    cur_ip = ""
+    in_peer = False
+    for line in text.splitlines():
+        s = line.strip()
+        if s == "[Peer]":
+            if in_peer and cur_pk and cur_ip:
+                peers.append({"public_key": cur_pk, "allowed_ips": cur_ip})
+            in_peer = True
+            cur_pk = ""
+            cur_ip = ""
+        elif s.startswith("["):
+            if in_peer and cur_pk and cur_ip:
+                peers.append({"public_key": cur_pk, "allowed_ips": cur_ip})
+            in_peer = False
+        elif in_peer:
+            if s.startswith("PublicKey"):
+                _, _, val = s.partition("=")
+                cur_pk = val.strip()
+            elif s.startswith("AllowedIPs"):
+                _, _, val = s.partition("=")
+                cur_ip = val.strip()
+    if in_peer and cur_pk and cur_ip:
+        peers.append({"public_key": cur_pk, "allowed_ips": cur_ip})
+    return priv, peers
+
+
 def apply_install(request: dict, observation: dict):
     desired = desired_config(request["config"])
-    private_key = request["private_key"]
-    key_bytes(private_key)
+    req_private_key = request.get("private_key")
+    controller_id = request.get("controller_id")
+    if controller_id is not None and (not isinstance(controller_id, str) or not controller_id.strip()):
+        raise Blocked("Invalid controller_id.")
+    controller_id = controller_id.strip() if isinstance(controller_id, str) else None
+    controller_label = request.get("controller_label")
+    controller_label = (
+        controller_label.strip()
+        if isinstance(controller_label, str) and controller_label.strip()
+        else (controller_id or "Desktop")
+    )
+    raw_controller_peers = request.get("controller_peers")
+    rotate_server_key = bool(request.get("rotate_server_key", False))
+    force_replace = bool(request.get("force_replace", False))
+    confirm_r3 = bool(request.get("confirm_r3", False))
+    revoke_controllers = [str(c) for c in (request.get("revoke_controllers") or []) if isinstance(c, str) and c]
+    revoke_credential_ids = [str(c) for c in (request.get("revoke_credential_ids") or []) if isinstance(c, str) and c]
+
+    server_iface = ipaddress.IPv4Interface(desired["server_address"])
+    controller_peers: list[dict] | None = None
+    if isinstance(raw_controller_peers, list):
+        controller_peers = []
+        seen_cids: set[str] = set()
+        for item in raw_controller_peers:
+            if not isinstance(item, dict):
+                raise Blocked("Invalid controller_peers entry.")
+            cid_item = str(item.get("id") or "").strip()
+            if not cid_item or cid_item in seen_cids:
+                raise Blocked("Duplicate or missing credential id in controller_peers.")
+            seen_cids.add(cid_item)
+            pk = str(item.get("public_key") or "").strip()
+            aip = str(item.get("allowed_ips") or "").strip()
+            key_bytes(pk)
+            try:
+                p_iface = ipaddress.IPv4Interface(aip)
+            except (TypeError, ValueError) as err:
+                raise Blocked("Invalid peer allowed_ips in controller_peers.") from err
+            if (
+                str(p_iface) != aip
+                or p_iface.network.prefixlen != 32
+                or p_iface.ip == server_iface.ip
+                or p_iface.ip not in server_iface.network
+                or p_iface.ip in (server_iface.network.network_address, server_iface.network.broadcast_address)
+            ):
+                raise Blocked("Peer allowed_ips must be a /32 inside server subnet.")
+            cname = str(item.get("name") or cid_item).strip() or cid_item
+            ckind = str(item.get("kind") or "device").strip()
+            if ckind not in ("controller", "device", "legacy"):
+                ckind = "device"
+            controller_peers.append(
+                {
+                    "id": cid_item,
+                    "name": cname,
+                    "kind": ckind,
+                    "public_key": pk,
+                    "allowed_ips": aip,
+                }
+            )
+    elif not desired.get("peer_public_key") or not desired.get("peer_address"):
+        raise Blocked("WireGuard install requires peer_public_key and peer_address.")
+
     ensure_routes(desired, observation)
 
+    owner = observation.get("owner")
+    existing_priv_key: str | None = None
+    existing_wg_peers: list[dict] = []
+    existing_controllers: dict = {}
+    if os.path.lexists(WIREGUARD) and not force_replace:
+        try:
+            existing_priv_key, existing_wg_peers = _parse_existing_wg_conf(read_owned(WIREGUARD, 0o600))
+        except Exception as err:
+            raise Blocked("Existing WireGuard config could not be read for safe merge.") from err
+        if isinstance(owner, dict) and owner.get("schema") == 2:
+            existing_controllers = json.loads(json.dumps(owner.get("controllers") or {}))
+        elif existing_wg_peers:
+            legacy_node_id = owner.get("node_id") if isinstance(owner, dict) else request["node_id"]
+            existing_controllers = {
+                "legacy": {
+                    "label": "Legacy",
+                    "node_id": legacy_node_id,
+                    "updated_at": 0,
+                    "credentials": [
+                        {
+                            "id": f"legacy-{idx + 1}",
+                            "name": f"legacy-peer-{idx + 1}",
+                            "kind": "legacy",
+                            "public_key": p["public_key"],
+                            "allowed_ips": p["allowed_ips"],
+                        }
+                        for idx, p in enumerate(existing_wg_peers)
+                    ],
+                }
+            }
+
+    other_controllers = _other_active_controllers(
+        {"schema": 2, "controllers": existing_controllers} if existing_controllers else owner,
+        controller_id,
+    )
+    subnet_changed = (
+        not force_replace
+        and isinstance(owner, dict)
+        and owner.get("config", {}).get("server_address") != desired["server_address"]
+    )
+    is_destructive = (
+        force_replace
+        or subnet_changed
+        or rotate_server_key
+        or bool(revoke_controllers)
+        or bool(revoke_credential_ids)
+    )
+    if is_destructive and other_controllers and not confirm_r3:
+        raise Blocked("Other controllers are active on this WireGuard VPS; explicit R3 confirmation is required.")
+
+    # Merge controller peer partitions
+    merged_controllers: dict = {}
+    if controller_peers is not None:
+        eff_cid = controller_id or "default"
+        if force_replace or subnet_changed:
+            merged_controllers = {}
+        else:
+            merged_controllers = json.loads(json.dumps(existing_controllers))
+            for rcid in revoke_controllers:
+                merged_controllers.pop(rcid, None)
+            if revoke_credential_ids:
+                revoke_set = set(revoke_credential_ids)
+                for cid_k in list(merged_controllers.keys()):
+                    kept = [
+                        c
+                        for c in (merged_controllers[cid_k].get("credentials") or [])
+                        if c.get("id") not in revoke_set
+                    ]
+                    if kept:
+                        merged_controllers[cid_k]["credentials"] = kept
+                    else:
+                        merged_controllers.pop(cid_k, None)
+
+        if "legacy" in merged_controllers and controller_peers:
+            incoming_pks = {p["public_key"] for p in controller_peers}
+            kept_legacy = [
+                leg_c
+                for leg_c in (merged_controllers["legacy"].get("credentials") or [])
+                if leg_c.get("public_key") not in incoming_pks
+            ]
+            if kept_legacy:
+                merged_controllers["legacy"]["credentials"] = kept_legacy
+            else:
+                merged_controllers.pop("legacy", None)
+
+        merged_controllers.pop(eff_cid, None)
+        if controller_peers:
+            merged_controllers[eff_cid] = {
+                "label": controller_label,
+                "node_id": request["node_id"],
+                "updated_at": int(time.time()),
+                "credentials": sorted(controller_peers, key=lambda c: c["id"]),
+            }
+
+        merged_controllers = normalize_controllers(merged_controllers)
+        all_creds = [
+            c
+            for meta in merged_controllers.values()
+            for c in meta.get("credentials", [])
+        ]
+        if not all_creds:
+            raise Blocked("At least one active WireGuard peer must remain; use uninstall to remove service.")
+        seen_pks: set[str] = set()
+        seen_ips: set[str] = set()
+        merged_peers: list[dict] = []
+        for c in all_creds:
+            pk = c["public_key"]
+            aip = c["allowed_ips"]
+            if pk in seen_pks or aip in seen_ips:
+                raise Blocked("WireGuard peer public key or tunnel IP conflicts with another controller on this VPS.")
+            seen_pks.add(pk)
+            seen_ips.add(aip)
+            merged_peers.append({"public_key": pk, "allowed_ips": aip})
+        merged_peers.sort(key=lambda x: (x["public_key"], x["allowed_ips"]))
+        desired["peers"] = merged_peers
+        desired["peers_hash"] = controllers_peers_hash(merged_controllers)
+        if controller_peers:
+            desired["peer_public_key"] = controller_peers[0]["public_key"]
+            desired["peer_address"] = controller_peers[0]["allowed_ips"]
+        else:
+            desired["peer_public_key"] = merged_peers[0]["public_key"]
+            desired["peer_address"] = merged_peers[0]["allowed_ips"]
+    else:
+        cid_key = controller_id or "legacy"
+        eff = effective_peers(desired)
+        merged_controllers = normalize_controllers(
+            {
+                cid_key: {
+                    "label": controller_label if controller_id else "Legacy",
+                    "node_id": request["node_id"],
+                    "updated_at": int(time.time()) if controller_id else 0,
+                    "credentials": [
+                        {
+                            "id": f"{cid_key}-peer-{idx + 1}",
+                            "name": f"peer-{idx + 1}",
+                            "kind": "legacy",
+                            "public_key": p["public_key"],
+                            "allowed_ips": p["allowed_ips"],
+                        }
+                        for idx, p in enumerate(eff)
+                    ],
+                }
+            }
+        )
+
+    backup_files: list[tuple[Path, bytes, int]] = []
     transitioning = False
-    if observation["owner"] is not None:
-        verify_key(desired, private_key)
-        same_owner = observation["owner"].get("node_id") == request["node_id"]
+    if observation["owner"] is not None or observation["pending"]:
+        same_owner = observation["owner"] is not None and observation["owner"].get("node_id") == request["node_id"]
         if (
             same_owner
+            and observation["owner"].get("schema") == SCHEMA
+            and not observation["pending"]
+            and not rotate_server_key
+            and not force_replace
+            and not revoke_controllers
+            and not revoke_credential_ids
             and observation["managed_files_valid"]
             and observation["dedicated_table"] == observation["owner"]["table"]
+            and desired.get("server_public_key") in ("", observation["owner"]["config"]["server_public_key"])
             and runtime_is_current(observation, observation["owner"]["config"])
-            and observation["owner"]["config"] == desired
+            and {k: v for k, v in observation["owner"]["config"].items() if k != "server_public_key"}
+            == {k: v for k, v in desired.items() if k != "server_public_key"}
+            and (
+                not controller_id
+                or (
+                    observation["owner"].get("controllers", {}).get(controller_id, {}).get("credentials")
+                    == merged_controllers.get(controller_id, {}).get("credentials")
+                )
+            )
         ):
             return "applied"
         transitioning = True
+        for bpath in (*ALL_FILES, OWNER):
+            if os.path.lexists(bpath):
+                info = bpath.lstat()
+                backup_files.append((bpath, bpath.read_bytes(), stat.S_IMODE(info.st_mode)))
         write_pending(request, observation)
         stop_services()
         for path in reversed(ALL_FILES):
@@ -1622,6 +2418,31 @@ def apply_install(request: dict, observation: dict):
         if not observation["wireguard_tools"]:
             install_package()
             run(SYSTEMCTL, "daemon-reload")
+
+    # Resolve server private/public key (prefer existing VPS key unless rotating/replacing)
+    if not force_replace and not rotate_server_key and existing_priv_key:
+        private_key = existing_priv_key
+        key_bytes(private_key)
+        derived_srv_pub = run(WG, "pubkey", stdin=private_key + "\n").strip()
+        if desired["server_public_key"] and desired["server_public_key"] != derived_srv_pub:
+            raise Blocked("Remote WireGuard server public key differs from local pinned key; sync or confirm key change first.")
+        desired["server_public_key"] = derived_srv_pub
+    elif isinstance(req_private_key, str) and req_private_key:
+        private_key = req_private_key
+        key_bytes(private_key)
+        derived_srv_pub = run(WG, "pubkey", stdin=private_key + "\n").strip()
+        if desired["server_public_key"]:
+            verify_key(desired, private_key)
+        else:
+            desired["server_public_key"] = derived_srv_pub
+    else:
+        private_key = run(WG, "genkey").strip()
+        key_bytes(private_key)
+        desired["server_public_key"] = run(WG, "pubkey", stdin=private_key + "\n").strip()
+
+    for p in effective_peers(desired):
+        if p["public_key"] == desired["server_public_key"]:
+            raise Blocked("Peer public key cannot match server public key.")
 
     written = []
     started = False
@@ -1657,6 +2478,17 @@ def apply_install(request: dict, observation: dict):
             stop_services()
         for path in reversed(written):
             erase(path)
+        if transitioning and backup_files:
+            for bpath, bdata, bmode in backup_files:
+                if bpath.parent:
+                    require_directory(bpath.parent, 0o755 if bpath != WIREGUARD and bpath != RULESET else 0o700)
+                save(bpath, bdata, bmode)
+            run(SYSTEMCTL, "daemon-reload")
+            try:
+                run(SYSTEMCTL, "enable", "--now", WG_SERVICE, timeout=40)
+            except NativeFailure:
+                pass
+            raise Blocked("In-place WireGuard update failed; previous configuration restored and pending state preserved.") from None
         if SYSCTL_CONF in written:
             run(SYSCTL, "-w", "net.ipv4.ip_forward=0")
         if written:
@@ -1679,6 +2511,7 @@ def apply_install(request: dict, observation: dict):
                 "config": desired,
                 "plan_digest": request["plan_digest"],
                 "table": actual["dedicated_table"],
+                "controllers": merged_controllers,
             }
         ),
         0o600,
@@ -1688,9 +2521,13 @@ def apply_install(request: dict, observation: dict):
 
 
 def apply_uninstall(request: dict, observation: dict):
-    if observation["owner"] is None:
+    if observation["owner"] is None and not observation["pending"]:
         ensure_fresh(observation)
         return "applied"
+    controller_id = request.get("controller_id")
+    other_controllers = _other_active_controllers(observation.get("owner"), controller_id)
+    if other_controllers and not request.get("confirm_r3"):
+        raise Blocked("Other controllers are active on this WireGuard VPS; explicit R3 confirmation is required to uninstall.")
     write_pending(request, observation)
     stop_services()
     for path in reversed(ALL_FILES):
@@ -1699,7 +2536,8 @@ def apply_uninstall(request: dict, observation: dict):
         run(SYSCTL, "-w", "net.ipv4.ip_forward=0")
     run(SYSTEMCTL, "daemon-reload")
     erase(OWNER)
-    ensure_fresh(observe(request["node_id"], listen_port=observation["owner"]["config"]["listen_port"]))
+    listen_port = int(((observation.get("owner") or {}).get("config") or request.get("config") or {}).get("listen_port", 51820))
+    ensure_fresh(observe(request["node_id"], listen_port=listen_port))
     erase(PENDING)
     return "applied"
 
@@ -1745,7 +2583,7 @@ def main() -> int:
         baseline = observe(node_id, listen_port=listen_port)
         if baseline != request["baseline"]:
             raise Blocked("Observed state drifted from the approved plan baseline.")
-        ensure_environment(baseline)
+        ensure_environment(baseline, allow_reconcile_pending=bool(request["baseline"].get("pending")))
         status = apply_install(request, baseline) if action == "install" else apply_uninstall(request, baseline)
         after = observe(node_id, listen_port=listen_port)
         print(json.dumps({"status": status, "baseline": after}, ensure_ascii=True, separators=(",", ":")))

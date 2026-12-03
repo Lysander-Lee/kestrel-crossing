@@ -1849,17 +1849,10 @@ mod tests {
                 name: "us-tun-01".to_string(),
                 protocol: "vless-reality".to_string(),
                 ip: "198.51.100.25".to_string(),
-                port: None,
-                sni: None,
                 provider: Some("manual".to_string()),
                 region: Some("美国".to_string()),
                 group: Some("日常".to_string()),
-                ssh_user: None,
-                ssh_port: None,
-                ssh_auth_mode: None,
-                ssh_key_path: None,
-                ssh_password: None,
-                host_key: None,
+                ..Default::default()
             },
         )
         .expect("create node");

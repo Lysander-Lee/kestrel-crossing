@@ -1,5 +1,5 @@
 use crate::journal::NodeJournal;
-use crate::secrets::{generate_reality_keypair, LocalSecretStore, SecretRef};
+use crate::secrets::{LocalSecretStore, SecretRef};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 const OBSERVATION_TTL: u64 = 900;
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct CreateNodePayload {
     pub name: String,
     pub protocol: String,
@@ -28,6 +28,17 @@ pub struct CreateNodePayload {
     pub ssh_key_path: Option<String>,
     pub ssh_password: Option<String>,
     pub host_key: Option<String>,
+    pub join_existing: Option<bool>,
+    pub force_replace: Option<bool>,
+    pub reality_public_key: Option<String>,
+    pub reality_short_id: Option<String>,
+    pub flow: Option<String>,
+    pub server_public_key: Option<String>,
+    pub server_address: Option<String>,
+    pub used_wg_ips: Option<Vec<String>>,
+    pub source_cidr: Option<String>,
+    pub snat: Option<bool>,
+    pub initial_observation: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -348,6 +359,196 @@ pub async fn lookup_ip_metadata(ip: &str) -> Value {
     })
 }
 
+pub fn compute_remote_state(spec: &Value, obs: Option<&Value>, local_controller_id: Option<&str>) -> Value {
+    let guest = obs.and_then(|o| o.get("guest")).unwrap_or(&Value::Null);
+    let owner = guest.get("owner").filter(|v| v.is_object());
+    let remote_schema = owner
+        .and_then(|ow| ow.get("schema"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(if owner.is_some() { 1 } else { 0 });
+
+    let mut remote_controllers: Vec<Value> = Vec::new();
+    if let Some(ow) = owner {
+        if remote_schema == 2 {
+            if let Some(ctrls) = ow.get("controllers").and_then(|v| v.as_object()) {
+                let mut keys: Vec<&String> = ctrls.keys().collect();
+                keys.sort();
+                for cid in keys {
+                    let meta = &ctrls[cid];
+                    let creds_raw = meta.get("credentials").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                    if creds_raw.is_empty() {
+                        continue;
+                    }
+                    let creds: Vec<Value> = creds_raw
+                        .iter()
+                        .map(|c| {
+                            json!({
+                                "id": c.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                                "name": c.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                                "kind": c.get("kind").and_then(|v| v.as_str()).unwrap_or("device"),
+                                "allowedIps": c.get("allowed_ips").and_then(|v| v.as_str()).unwrap_or(""),
+                            })
+                        })
+                        .collect();
+                    let is_self = local_controller_id == Some(cid.as_str());
+                    remote_controllers.push(json!({
+                        "id": cid,
+                        "label": meta.get("label").and_then(|v| v.as_str()).unwrap_or(cid.as_str()),
+                        "nodeId": meta.get("node_id").and_then(|v| v.as_str()).unwrap_or(""),
+                        "updatedAt": meta.get("updated_at").and_then(|v| v.as_u64()).unwrap_or(0),
+                        "isSelf": is_self,
+                        "credentialCount": creds.len(),
+                        "credentials": creds,
+                    }));
+                }
+            }
+        } else {
+            remote_controllers.push(json!({
+                "id": "legacy",
+                "label": "Legacy",
+                "nodeId": ow.get("node_id").and_then(|v| v.as_str()).unwrap_or(""),
+                "updatedAt": 0,
+                "isSelf": false,
+                "credentialCount": 1,
+                "credentials": [],
+            }));
+        }
+    }
+
+    let other_controller_count = remote_controllers
+        .iter()
+        .filter(|c| !c["isSelf"].as_bool().unwrap_or(false))
+        .count();
+    let local_controller_registered = remote_controllers
+        .iter()
+        .any(|c| c["isSelf"].as_bool().unwrap_or(false) && c["credentialCount"].as_u64().unwrap_or(0) > 0);
+
+    let mut changes: Vec<Value> = Vec::new();
+    let mut server_key_changed = false;
+
+    if let Some(cfg) = owner.and_then(|ow| ow.get("config")).filter(|v| v.is_object()) {
+        let local_proto = spec.get("protocol").and_then(|v| v.as_str()).unwrap_or("wireguard");
+        let remote_proto = cfg.get("protocol").and_then(|v| v.as_str()).unwrap_or("wireguard");
+        if local_proto != remote_proto {
+            changes.push(json!({
+                "field": "transport.protocol",
+                "local": local_proto,
+                "remote": remote_proto,
+            }));
+        }
+
+        let local_port = spec.get("listen_port").and_then(|v| v.as_u64()).unwrap_or(443);
+        let remote_port = cfg.get("listen_port").and_then(|v| v.as_u64()).unwrap_or(443);
+        if local_port != remote_port {
+            changes.push(json!({
+                "field": "transport.listen_port",
+                "local": local_port.to_string(),
+                "remote": remote_port.to_string(),
+            }));
+        }
+
+        let local_cidr = spec.get("source_cidr").and_then(|v| v.as_str()).unwrap_or("0.0.0.0/0");
+        let remote_cidr = cfg.get("source_cidr").and_then(|v| v.as_str()).unwrap_or("0.0.0.0/0");
+        if local_cidr != remote_cidr {
+            changes.push(json!({
+                "field": "firewall.source_cidr",
+                "local": local_cidr,
+                "remote": remote_cidr,
+            }));
+        }
+
+        if local_proto == remote_proto && remote_proto != "wireguard" {
+            let local_sni = spec.get("sni").and_then(|v| v.as_str()).unwrap_or("");
+            let remote_sni = cfg.get("sni").and_then(|v| v.as_str()).unwrap_or("");
+            if local_sni != remote_sni {
+                changes.push(json!({
+                    "field": "tls.sni",
+                    "local": local_sni,
+                    "remote": remote_sni,
+                }));
+            }
+        }
+
+        if local_proto == remote_proto && remote_proto == "vless-reality" {
+            let local_pub = spec.get("reality_public_key").and_then(|v| v.as_str()).unwrap_or("");
+            let remote_pub = cfg.get("reality_public_key").and_then(|v| v.as_str()).unwrap_or("");
+            if !remote_pub.is_empty() && local_pub != remote_pub {
+                if !local_pub.is_empty() {
+                    server_key_changed = true;
+                }
+                changes.push(json!({
+                    "field": "reality.public_key",
+                    "local": if local_pub.is_empty() { "(unpinned)" } else { local_pub },
+                    "remote": remote_pub,
+                }));
+            }
+            let local_sid = spec.get("reality_short_id").and_then(|v| v.as_str()).unwrap_or("");
+            let remote_sid = cfg.get("reality_short_id").and_then(|v| v.as_str()).unwrap_or("");
+            if !remote_sid.is_empty() && local_sid != remote_sid {
+                changes.push(json!({
+                    "field": "reality.short_id",
+                    "local": if local_sid.is_empty() { "(unpinned)" } else { local_sid },
+                    "remote": remote_sid,
+                }));
+            }
+            let local_flow = spec.get("flow").and_then(|v| v.as_str()).unwrap_or("xtls-rprx-vision");
+            let remote_flow = cfg.get("flow").and_then(|v| v.as_str()).unwrap_or("xtls-rprx-vision");
+            if local_flow != remote_flow {
+                changes.push(json!({
+                    "field": "vless.flow",
+                    "local": local_flow,
+                    "remote": remote_flow,
+                }));
+            }
+        }
+
+        if local_proto == remote_proto && remote_proto == "wireguard" {
+            let local_pub = spec.get("server_public_key").and_then(|v| v.as_str()).unwrap_or("");
+            let remote_pub = cfg.get("server_public_key").and_then(|v| v.as_str()).unwrap_or("");
+            if !remote_pub.is_empty() && local_pub != remote_pub {
+                if !local_pub.is_empty() {
+                    server_key_changed = true;
+                }
+                changes.push(json!({
+                    "field": "wireguard.server_public_key",
+                    "local": if local_pub.is_empty() { "(unpinned)" } else { local_pub },
+                    "remote": remote_pub,
+                }));
+            }
+            let local_subnet = spec.get("server_address").and_then(|v| v.as_str()).unwrap_or("");
+            let remote_subnet = cfg.get("server_address").and_then(|v| v.as_str()).unwrap_or("");
+            if !remote_subnet.is_empty() && local_subnet != remote_subnet {
+                changes.push(json!({
+                    "field": "wireguard.server_address",
+                    "local": local_subnet,
+                    "remote": remote_subnet,
+                }));
+            }
+            let local_snat = spec.get("ipv4_egress").and_then(|v| v.as_bool()).unwrap_or(true);
+            let remote_snat = cfg.get("ipv4_egress").and_then(|v| v.as_bool()).unwrap_or(true);
+            if local_snat != remote_snat {
+                changes.push(json!({
+                    "field": "firewall.ipv4_egress",
+                    "local": if local_snat { "enabled" } else { "disabled" },
+                    "remote": if remote_snat { "enabled" } else { "disabled" },
+                }));
+            }
+        }
+    }
+
+    json!({
+        "remoteSchema": remote_schema,
+        "remoteControllers": remote_controllers,
+        "otherControllerCount": other_controller_count,
+        "localControllerRegistered": local_controller_registered,
+        "remoteDrift": {
+            "hasDrift": !changes.is_empty(),
+            "serverKeyChanged": server_key_changed,
+            "changes": changes,
+        }
+    })
+}
+
 pub fn load_workspace_snapshot(
     ws: &Path,
     logs: &[Value],
@@ -365,6 +566,7 @@ pub fn load_workspace_snapshot(
     } else {
         None
     };
+    let local_controller_id = crate::backup::load_authority(ws).map(|a| a.device_id);
 
     let mut nodes = Vec::new();
     let mut plans = Vec::new();
@@ -398,7 +600,7 @@ pub fn load_workspace_snapshot(
             let port_listening = obs
                 .as_ref()
                 .and_then(|o| o.get("guest"))
-                .and_then(|g| g.get("port_listening"))
+                .and_then(|g| g.get("port_listening").or_else(|| g.get("udp_port_listening")))
                 .and_then(|b| b.as_bool())
                 .unwrap_or(false);
             let owner_obj = obs
@@ -414,11 +616,26 @@ pub fn load_workspace_snapshot(
                 .filter(|id| !id.is_empty() && *id != node_id.as_str())
                 .unwrap_or("");
 
+            let remote_state = compute_remote_state(&spec, obs.as_ref(), local_controller_id.as_deref());
+            let remote_schema = remote_state["remoteSchema"].as_u64().unwrap_or(0);
+            let has_drift = remote_state["remoteDrift"]["hasDrift"].as_bool().unwrap_or(false);
+            let local_registered = remote_state["localControllerRegistered"].as_bool().unwrap_or(false);
+
             let is_blocked = blocked_node_id.as_deref() == Some(node_id.as_str());
             let status = if is_blocked {
                 "blocked"
-            } else if port_listening && owner_matches {
-                "ok"
+            } else if port_listening {
+                if remote_schema == 2 {
+                    if !has_drift && local_registered {
+                        "ok"
+                    } else {
+                        "partial"
+                    }
+                } else if owner_matches && !has_drift {
+                    "ok"
+                } else {
+                    "partial"
+                }
             } else {
                 "pending"
             };
@@ -492,6 +709,11 @@ pub fn load_workspace_snapshot(
                 "hostFp": crate::ssh::fingerprint_for_host_key(spec.get("host_key").and_then(|v| v.as_str()).unwrap_or("")),
                 "wgPub": spec.get("server_public_key").and_then(|v| v.as_str()).unwrap_or(""),
                 "remoteOwner": remote_owner,
+                "remoteSchema": remote_state["remoteSchema"],
+                "remoteControllers": remote_state["remoteControllers"],
+                "otherControllerCount": remote_state["otherControllerCount"],
+                "remoteDrift": remote_state["remoteDrift"],
+                "localControllerRegistered": remote_state["localControllerRegistered"],
                 "lastProbe": probe.as_ref().and_then(|p| p.get("probed_at")).and_then(|v| v.as_u64()).map(|t| t.to_string()).unwrap_or_else(|| "未测速".to_string()),
                 "lastObserved": obs.as_ref().and_then(|o| o.get("observed_at")).and_then(|v| v.as_u64()).map(|t| t.to_string()).unwrap_or_else(|| "尚未观测".to_string()),
             }));
@@ -542,6 +764,10 @@ pub fn load_workspace_snapshot(
                     .and_then(|s| s.get("revision"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                let force_replace = plan_obj
+                    .get("force_replace")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let prev_owner = plan_obj
                     .get("observation")
                     .and_then(|o| o.get("guest"))
@@ -549,23 +775,28 @@ pub fn load_workspace_snapshot(
                     .and_then(|ow| ow.get("node_id"))
                     .and_then(|v| v.as_str())
                     .filter(|id| !id.is_empty() && *id != node_id.as_str());
-                let summary = if action == "uninstall" {
-                    match prev_owner {
+                let summary = match action.as_str() {
+                    "uninstall" => match prev_owner {
                         Some(prev) => format!("卸载回收 {node_id}（清理远端 {prev}）"),
                         None if rev.is_empty() => format!("卸载回收 {node_id} ({proto})"),
                         None => format!("卸载回收 {node_id} ({proto} · r{rev})"),
-                    }
-                } else {
-                    match prev_owner {
+                    },
+                    "rotate-server-key" => format!("轮换服务端密钥 {node_id} ({proto})"),
+                    "revoke-remote" => format!("吊销远端接入凭据 {node_id} ({proto})"),
+                    _ if force_replace => match prev_owner {
+                        Some(prev) => format!("强制覆盖重部署 {node_id}（替换 {prev} · {proto}）"),
+                        None => format!("强制覆盖重部署 {node_id} ({proto})"),
+                    },
+                    _ => match prev_owner {
                         Some(prev) if rev.is_empty() => {
-                            format!("接管部署 {node_id}（替换远端 {prev} · {proto}）")
+                            format!("增量接入/收敛 {node_id}（保留 {prev} · {proto}）")
                         }
                         Some(prev) => {
-                            format!("接管部署 {node_id}（替换远端 {prev} · {proto} · r{rev}）")
+                            format!("增量接入/收敛 {node_id}（保留 {prev} · {proto} · r{rev}）")
                         }
                         None if rev.is_empty() => format!("部署收敛 {node_id} ({proto})"),
                         None => format!("部署收敛 {node_id} ({proto} · r{rev})"),
-                    }
+                    },
                 };
                 let created_ts = plan_obj
                     .get("created_at")
@@ -589,12 +820,37 @@ pub fn load_workspace_snapshot(
                             &action,
                         )
                     });
+                let risk = plan_obj
+                    .get("risk")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(if action == "uninstall" { "R3" } else { "R2" });
+                let requires_r3 = plan_obj
+                    .get("requires_r3_confirm")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let r3_warning = plan_obj
+                    .get("r3_warning")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let affected_controllers = plan_obj
+                    .get("affected_controllers")
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                let affected_cred_count = plan_obj
+                    .get("affected_credential_count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+
                 plans.push(json!({
                     "id": format!("{action}-{}", &digest[..8.min(digest.len())]),
                     "nodeId": node_id,
                     "nodeName": node_id,
                     "action": action,
-                    "risk": if action == "uninstall" { "R3" } else { "R2" },
+                    "risk": risk,
+                    "requiresR3Confirm": requires_r3,
+                    "r3Warning": r3_warning,
+                    "affectedControllers": affected_controllers,
+                    "affectedCredentialCount": affected_cred_count,
                     "status": plan_status,
                     "createdAt": format_unix_short(created_ts),
                     "createdAtUnix": created_ts,
@@ -706,6 +962,16 @@ pub fn create_node_in_workspace(
         ""
     };
 
+    let join_existing = payload.join_existing.unwrap_or(false) && !payload.force_replace.unwrap_or(false);
+    let force_replace = payload.force_replace.unwrap_or(false);
+    let source_cidr = payload
+        .source_cidr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("0.0.0.0/0");
+    let ipv4_egress = payload.snat.unwrap_or(true);
+
     let mut spec = json!({
         "node_id": node_id,
         "protocol": protocol,
@@ -718,12 +984,17 @@ pub fn create_node_in_workspace(
         "host_key": payload.host_key.as_deref().unwrap_or(""),
         "listen_port": listen_port,
         "sni": sni,
-        "source_cidr": "0.0.0.0/0",
-        "ipv4_egress": true,
+        "source_cidr": source_cidr,
+        "ipv4_egress": ipv4_egress,
         "provider": payload.provider.as_deref().unwrap_or("manual"),
         "region": payload.region.as_deref().unwrap_or(""),
         "group": payload.group.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("未分组"),
     });
+    if force_replace {
+        spec.as_object_mut()
+            .expect("object")
+            .insert("force_replace_pending".to_string(), json!(true));
+    }
 
     if auth_mode == "password" {
         let pwd = payload
@@ -745,19 +1016,7 @@ pub fn create_node_in_workspace(
     }
 
     if protocol == "vless-reality" {
-        let (priv_bytes, pub_b64u) = generate_reality_keypair();
-        let mut sid = [0u8; 4];
-        rand::thread_rng().fill_bytes(&mut sid);
-        let short_id = hex::encode(sid);
         let client_uuid = Uuid::new_v4().to_string();
-
-        let reality_ref = SecretRef {
-            logical_key_id: format!("{node_id}-reality"),
-            version: 1,
-            kind: "reality-private-key".to_string(),
-            fingerprint: None,
-            custody: "local".to_string(),
-        };
         let client_ref = SecretRef {
             logical_key_id: format!("{node_id}-uuid"),
             version: 1,
@@ -765,14 +1024,29 @@ pub fn create_node_in_workspace(
             fingerprint: None,
             custody: "local".to_string(),
         };
-        store.put_active(&reality_ref, &*priv_bytes)?;
         store.put_active(&client_ref, client_uuid.as_bytes())?;
 
+        let reality_pub = if join_existing {
+            payload.reality_public_key.as_deref().unwrap_or("").trim()
+        } else {
+            ""
+        };
+        let reality_sid = if join_existing {
+            payload.reality_short_id.as_deref().unwrap_or("").trim()
+        } else {
+            ""
+        };
+        let flow = payload
+            .flow
+            .as_deref()
+            .map(str::trim)
+            .filter(|_| join_existing)
+            .unwrap_or("xtls-rprx-vision");
+
         let map = spec.as_object_mut().expect("object");
-        map.insert("flow".to_string(), json!("xtls-rprx-vision"));
-        map.insert("reality_public_key".to_string(), json!(pub_b64u));
-        map.insert("reality_short_id".to_string(), json!(short_id));
-        map.insert("secret_ref".to_string(), serde_json::to_value(&reality_ref).map_err(|e| e.to_string())?);
+        map.insert("flow".to_string(), json!(flow));
+        map.insert("reality_public_key".to_string(), json!(reality_pub));
+        map.insert("reality_short_id".to_string(), json!(reality_sid));
         map.insert("client_key_ref".to_string(), serde_json::to_value(&client_ref).map_err(|e| e.to_string())?);
     } else if protocol == "hysteria2" {
         let pw = Uuid::new_v4().simple().to_string();
@@ -790,34 +1064,332 @@ pub fn create_node_in_workspace(
     } else if protocol == "wireguard" {
         use base64::engine::general_purpose::STANDARD;
         use base64::Engine;
-        let (srv_priv_b64, srv_pub_b64) = crate::devices::generate_ephemeral_wg_keypair();
-        let (_def_peer_priv, def_peer_pub) = crate::devices::generate_ephemeral_wg_keypair();
-        let srv_priv_bytes = STANDARD
-            .decode(srv_priv_b64.as_str())
-            .map_err(|_| "生成 WireGuard 服务端私钥失败。".to_string())?;
-        let srv_ref = SecretRef {
-            logical_key_id: format!("{node_id}-wg-server"),
+        let (cli_priv_b64, cli_pub_b64) = crate::devices::generate_ephemeral_wg_keypair();
+        let cli_priv_bytes = STANDARD
+            .decode(cli_priv_b64.as_str())
+            .map_err(|_| "生成 WireGuard 本机客户端私钥失败。".to_string())?;
+        let client_ref = SecretRef {
+            logical_key_id: format!("{node_id}-wg-client"),
             version: 1,
-            kind: "wireguard-server-private-key".to_string(),
-            fingerprint: Some(srv_pub_b64.clone()),
+            kind: "wireguard-client-private-key".to_string(),
+            fingerprint: Some(cli_pub_b64.clone()),
             custody: "local".to_string(),
         };
-        store.put_active(&srv_ref, &srv_priv_bytes)?;
-        let mut octet_byte = [0u8; 1];
-        rand::thread_rng().fill_bytes(&mut octet_byte);
-        let subnet_octet = 10u8 + (octet_byte[0] % 220);
+        store.put_active(&client_ref, &cli_priv_bytes)?;
+
+        let server_address = if join_existing {
+            payload
+                .server_address
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
+            let mut octet_byte = [0u8; 1];
+            rand::thread_rng().fill_bytes(&mut octet_byte);
+            let subnet_octet = 10u8 + (octet_byte[0] % 220);
+            format!("10.203.{subnet_octet}.1/24")
+        });
+        let server_pub = if join_existing {
+            payload.server_public_key.as_deref().unwrap_or("").trim()
+        } else {
+            ""
+        };
+        let used_ips = payload.used_wg_ips.as_deref().unwrap_or(&[]);
+        let peer_address = crate::devices::allocate_wg_ip_for_subnet(&server_address, used_ips);
+
         let map = spec.as_object_mut().expect("object");
-        map.insert("server_address".to_string(), json!(format!("10.203.{subnet_octet}.1/24")));
-        map.insert("peer_address".to_string(), json!(format!("10.203.{subnet_octet}.2/32")));
-        map.insert("server_public_key".to_string(), json!(srv_pub_b64));
-        map.insert("peer_public_key".to_string(), json!(def_peer_pub));
-        map.insert("secret_ref".to_string(), serde_json::to_value(&srv_ref).map_err(|e| e.to_string())?);
+        map.insert("server_address".to_string(), json!(server_address));
+        map.insert("peer_address".to_string(), json!(peer_address));
+        map.insert("server_public_key".to_string(), json!(server_pub));
+        map.insert("peer_public_key".to_string(), json!(cli_pub_b64));
+        map.insert("client_key_ref".to_string(), serde_json::to_value(&client_ref).map_err(|e| e.to_string())?);
+        if !used_ips.is_empty() {
+            map.insert("used_wg_ips".to_string(), json!(used_ips));
+        }
     } else {
         return Err(format!("暂不支持协议 {protocol}。"));
     }
 
     atomic_write_json(&node_dir.join("spec.json"), &spec)?;
+    if let Some(mut guest_obs) = payload.initial_observation.clone() {
+        if let Some(obj) = guest_obs.as_object_mut() {
+            obj.insert("node_id".to_string(), json!(node_id));
+            let obs_doc = json!({
+                "observed_at": unix_now(),
+                "guest": guest_obs,
+            });
+            atomic_write_json(&node_dir.join("observation.json"), &obs_doc)?;
+        }
+    }
     Ok(spec)
+}
+
+/// Ensures a WireGuard node has a local desktop client keypair (`client_key_ref` + `peer_public_key`)
+/// without altering its server public key or bound devices (safe auto-repair for v0.2.1 legacy nodes).
+pub fn ensure_wg_desktop_client_key(
+    ws: &Path,
+    store: &LocalSecretStore,
+    node_id: &str,
+) -> Result<Value, String> {
+    let spec_path = ws.join("nodes").join(node_id).join("spec.json");
+    let mut spec = read_json_optional(&spec_path)
+        .ok_or_else(|| format!("未找到节点 {node_id} 的规格文件。"))?;
+    if spec.get("protocol").and_then(|v| v.as_str()) != Some("wireguard") {
+        return Ok(spec);
+    }
+    if spec.get("client_key_ref").is_some_and(|v| !v.is_null()) {
+        return Ok(spec);
+    }
+
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    let (cli_priv_b64, cli_pub_b64) = crate::devices::generate_ephemeral_wg_keypair();
+    let cli_priv_bytes = STANDARD
+        .decode(cli_priv_b64.as_str())
+        .map_err(|_| "生成 WireGuard 本机客户端私钥失败。".to_string())?;
+    let client_ref = SecretRef {
+        logical_key_id: format!("{node_id}-wg-client"),
+        version: 1,
+        kind: "wireguard-client-private-key".to_string(),
+        fingerprint: Some(cli_pub_b64.clone()),
+        custody: "local".to_string(),
+    };
+    store.put_active(&client_ref, &cli_priv_bytes)?;
+
+    let server_addr = spec
+        .get("server_address")
+        .and_then(|v| v.as_str())
+        .unwrap_or("10.203.219.1/24")
+        .to_string();
+    let used = crate::devices::collect_remote_used_wg_ips(ws, node_id);
+    let current_peer = spec.get("peer_address").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let need_new_ip = current_peer.is_empty() || used.iter().any(|u| u == &current_peer);
+    let next_peer_ip = if need_new_ip {
+        crate::devices::allocate_wg_ip_for_subnet(&server_addr, &used)
+    } else {
+        current_peer
+    };
+
+    if let Some(obj) = spec.as_object_mut() {
+        obj.insert("peer_public_key".to_string(), json!(cli_pub_b64));
+        obj.insert("peer_address".to_string(), json!(next_peer_ip));
+        obj.insert("client_key_ref".to_string(), serde_json::to_value(&client_ref).map_err(|e| e.to_string())?);
+    }
+    atomic_write_json(&spec_path, &spec)?;
+    Ok(spec)
+}
+
+pub fn sync_node_from_remote(
+    ws: &Path,
+    store: &LocalSecretStore,
+    node_id: &str,
+    accept_server_key_change: bool,
+) -> Result<Value, String> {
+    let node_dir = ws.join("nodes").join(node_id);
+    let spec_path = node_dir.join("spec.json");
+    let mut spec = read_json_optional(&spec_path)
+        .ok_or_else(|| format!("未找到节点 {node_id} 规格文件。"))?;
+    let obs = read_json_optional(&node_dir.join("observation.json"))
+        .ok_or_else(|| "尚未获取远端只读观测基线，请先执行一次只读观测。".to_string())?;
+    let owner = obs
+        .get("guest")
+        .and_then(|g| g.get("owner"))
+        .filter(|v| v.is_object())
+        .ok_or_else(|| "远端节点尚未部署或缺少配置信息，无法同步。".to_string())?;
+    let remote_cfg = owner
+        .get("config")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| "远端节点缺少配置对象。".to_string())?;
+
+    let local_cid = crate::backup::load_authority(ws).map(|a| a.device_id);
+    let state_view = compute_remote_state(&spec, Some(&obs), local_cid.as_deref());
+    let key_changed = state_view["remoteDrift"]["serverKeyChanged"].as_bool().unwrap_or(false);
+    if key_changed && !accept_server_key_change {
+        return Err("远端服务端公钥已发生变化，请勾选核实确认后再同步到本地。".to_string());
+    }
+
+    let remote_proto = remote_cfg
+        .get("protocol")
+        .and_then(|v| v.as_str())
+        .unwrap_or("wireguard")
+        .to_string();
+
+    {
+        let obj = spec.as_object_mut().ok_or_else(|| "spec.json 格式异常".to_string())?;
+        obj.insert("protocol".to_string(), json!(remote_proto));
+        if let Some(p) = remote_cfg.get("listen_port").and_then(|v| v.as_u64()) {
+            obj.insert("listen_port".to_string(), json!(p));
+        }
+        if let Some(cidr) = remote_cfg.get("source_cidr").and_then(|v| v.as_str()) {
+            obj.insert("source_cidr".to_string(), json!(cidr));
+        }
+        if remote_proto == "vless-reality" {
+            if let Some(sni) = remote_cfg.get("sni").and_then(|v| v.as_str()) {
+                obj.insert("sni".to_string(), json!(sni));
+            }
+            if let Some(pub_k) = remote_cfg.get("reality_public_key").and_then(|v| v.as_str()) {
+                obj.insert("reality_public_key".to_string(), json!(pub_k));
+            }
+            if let Some(sid) = remote_cfg.get("reality_short_id").and_then(|v| v.as_str()) {
+                obj.insert("reality_short_id".to_string(), json!(sid));
+            }
+            let flow = remote_cfg
+                .get("flow")
+                .and_then(|v| v.as_str())
+                .unwrap_or("xtls-rprx-vision");
+            obj.insert("flow".to_string(), json!(flow));
+        } else if remote_proto == "hysteria2" {
+            if let Some(sni) = remote_cfg.get("sni").and_then(|v| v.as_str()) {
+                obj.insert("sni".to_string(), json!(sni));
+            }
+            if let Some(skip) = remote_cfg.get("skip_cert_verify").and_then(|v| v.as_bool()) {
+                obj.insert("skip_cert_verify".to_string(), json!(skip));
+            }
+        } else if remote_proto == "wireguard" {
+            if let Some(srv_pub) = remote_cfg.get("server_public_key").and_then(|v| v.as_str()) {
+                obj.insert("server_public_key".to_string(), json!(srv_pub));
+            }
+            if let Some(srv_addr) = remote_cfg.get("server_address").and_then(|v| v.as_str()) {
+                obj.insert("server_address".to_string(), json!(srv_addr));
+            }
+            if let Some(egress) = remote_cfg.get("ipv4_egress").and_then(|v| v.as_bool()) {
+                obj.insert("ipv4_egress".to_string(), json!(egress));
+            }
+            obj.insert("sni".to_string(), json!(""));
+        }
+    }
+
+    // Ensure local client credential matches target protocol
+    if remote_proto == "vless-reality" {
+        let need_uuid = spec
+            .get("client_key_ref")
+            .and_then(|v| v.get("kind"))
+            .and_then(|v| v.as_str())
+            != Some("vless-uuid");
+        if need_uuid {
+            let client_uuid = Uuid::new_v4().to_string();
+            let client_ref = SecretRef {
+                logical_key_id: format!("{node_id}-uuid"),
+                version: 1,
+                kind: "vless-uuid".to_string(),
+                fingerprint: None,
+                custody: "local".to_string(),
+            };
+            store.put_active(&client_ref, client_uuid.as_bytes())?;
+            spec.as_object_mut()
+                .expect("obj")
+                .insert("client_key_ref".to_string(), serde_json::to_value(&client_ref).map_err(|e| e.to_string())?);
+        }
+    } else if remote_proto == "hysteria2" {
+        let need_pw = spec
+            .get("client_key_ref")
+            .and_then(|v| v.get("kind"))
+            .and_then(|v| v.as_str())
+            != Some("hysteria2-password");
+        if need_pw {
+            let pw = Uuid::new_v4().simple().to_string();
+            let client_ref = SecretRef {
+                logical_key_id: format!("{node_id}-hy2pw"),
+                version: 1,
+                kind: "hysteria2-password".to_string(),
+                fingerprint: None,
+                custody: "local".to_string(),
+            };
+            store.put_active(&client_ref, pw.as_bytes())?;
+            spec.as_object_mut()
+                .expect("obj")
+                .insert("client_key_ref".to_string(), serde_json::to_value(&client_ref).map_err(|e| e.to_string())?);
+        }
+    } else if remote_proto == "wireguard" {
+        let need_wg = spec
+            .get("client_key_ref")
+            .and_then(|v| v.get("kind"))
+            .and_then(|v| v.as_str())
+            != Some("wireguard-client-private-key");
+        if need_wg {
+            spec.as_object_mut().expect("obj").remove("client_key_ref");
+            atomic_write_json(&spec_path, &spec)?;
+            spec = ensure_wg_desktop_client_key(ws, store, node_id)?;
+        }
+        let srv_addr = spec
+            .get("server_address")
+            .and_then(|v| v.as_str())
+            .unwrap_or("10.203.219.1/24");
+        let srv_prefix = srv_addr.split('.').take(3).collect::<Vec<_>>().join(".");
+        let cur_peer = spec.get("peer_address").and_then(|v| v.as_str()).unwrap_or("");
+        let my_pk = spec.get("peer_public_key").and_then(|v| v.as_str()).unwrap_or("");
+        let mut remote_other_ips: Vec<String> = Vec::new();
+        if let Some(peers) = remote_cfg.get("peers").and_then(|v| v.as_array()) {
+            for p in peers {
+                if p.get("public_key").and_then(|v| v.as_str()) != Some(my_pk) {
+                    if let Some(ip) = p.get("allowed_ips").and_then(|v| v.as_str()) {
+                        remote_other_ips.push(ip.to_string());
+                    }
+                }
+            }
+        }
+        let same_subnet = !srv_prefix.is_empty() && cur_peer.starts_with(&format!("{srv_prefix}."));
+        let collides = remote_other_ips.iter().any(|ip| ip == cur_peer);
+        if !same_subnet || collides {
+            let next_ip = crate::devices::allocate_wg_ip_for_subnet(srv_addr, &remote_other_ips);
+            spec.as_object_mut()
+                .expect("obj")
+                .insert("peer_address".to_string(), json!(next_ip));
+        }
+    }
+
+    atomic_write_json(&spec_path, &spec)?;
+    Ok(spec)
+}
+
+/// Pins server-generated public keys & tunnel addresses back into local `spec.json` after successful apply.
+pub fn pin_applied_server_public_fields(ws: &Path, node_id: &str, observed_after: &Value, overwrite_existing: bool) -> Result<(), String> {
+    let spec_path = ws.join("nodes").join(node_id).join("spec.json");
+    let Some(mut spec) = read_json_optional(&spec_path) else {
+        return Ok(());
+    };
+    let Some(remote_cfg) = observed_after
+        .get("owner")
+        .and_then(|ow| ow.get("config"))
+        .filter(|v| v.is_object())
+    else {
+        return Ok(());
+    };
+    let mut changed = false;
+    let proto = spec.get("protocol").and_then(|v| v.as_str()).unwrap_or("wireguard").to_string();
+    if let Some(obj) = spec.as_object_mut() {
+        if obj.remove("force_replace_pending").is_some() {
+            changed = true;
+        }
+        if obj.remove("used_wg_ips").is_some() {
+            changed = true;
+        }
+        if proto == "vless-reality" {
+            for field in ["reality_public_key", "reality_short_id"] {
+                let remote_val = remote_cfg.get(field).and_then(|v| v.as_str()).unwrap_or("");
+                let local_val = obj.get(field).and_then(|v| v.as_str()).unwrap_or("");
+                if !remote_val.is_empty() && (local_val.is_empty() || overwrite_existing) && local_val != remote_val {
+                    obj.insert(field.to_string(), json!(remote_val));
+                    changed = true;
+                }
+            }
+        } else if proto == "wireguard" {
+            let remote_srv_pub = remote_cfg.get("server_public_key").and_then(|v| v.as_str()).unwrap_or("");
+            let local_srv_pub = obj.get("server_public_key").and_then(|v| v.as_str()).unwrap_or("");
+            if !remote_srv_pub.is_empty() && (local_srv_pub.is_empty() || overwrite_existing) && local_srv_pub != remote_srv_pub {
+                obj.insert("server_public_key".to_string(), json!(remote_srv_pub));
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        atomic_write_json(&spec_path, &spec)?;
+    }
+    Ok(())
 }
 
 pub fn update_node_in_workspace(
@@ -1042,6 +1614,7 @@ pub fn compute_plan_diffs(spec: &Value, obs: &Value, action: &str) -> Vec<Value>
         .unwrap_or("");
     let port_listening = guest
         .get("port_listening")
+        .or_else(|| guest.get("udp_port_listening"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
@@ -1073,6 +1646,22 @@ pub fn compute_plan_diffs(spec: &Value, obs: &Value, action: &str) -> Vec<Value>
         return diffs;
     }
 
+    if action == "rotate-server-key" {
+        diffs.push(json!({
+            "field": "server.identity_key",
+            "before": "current VPS keypair",
+            "after": "new VPS-generated keypair (R3)",
+        }));
+    }
+
+    if action == "revoke-remote" {
+        diffs.push(json!({
+            "field": "remote.credentials",
+            "before": "active remote partition/credential",
+            "after": "revoked on VPS (R3)",
+        }));
+    }
+
     if owner_node_id != desired_node {
         diffs.push(json!({
             "field": "remote.owner",
@@ -1081,8 +1670,9 @@ pub fn compute_plan_diffs(spec: &Value, obs: &Value, action: &str) -> Vec<Value>
         }));
     }
 
-    let obs_rev = owner
-        .and_then(|o| o.get("revision"))
+    let obs_rev = owner_cfg
+        .and_then(|c| c.get("revision"))
+        .or_else(|| owner.and_then(|o| o.get("revision")))
         .and_then(|v| v.as_str())
         .unwrap_or("(none)");
     if !desired_rev.is_empty() && obs_rev != desired_rev {
@@ -1190,14 +1780,43 @@ pub fn compute_plan_diffs(spec: &Value, obs: &Value, action: &str) -> Vec<Value>
     diffs
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PlanRequestOptions {
+    pub action: String,
+    pub force_replace: bool,
+    pub revoke_controllers: Vec<String>,
+    pub revoke_credential_ids: Vec<String>,
+}
+
 pub fn build_immutable_plan(
     ws: &Path,
     node_id: &str,
     action: &str,
     impl_digest: &str,
 ) -> Result<Value, String> {
-    if action != "install" && action != "uninstall" {
+    build_immutable_plan_with_options(
+        ws,
+        node_id,
+        PlanRequestOptions {
+            action: action.to_string(),
+            ..Default::default()
+        },
+        impl_digest,
+    )
+}
+
+pub fn build_immutable_plan_with_options(
+    ws: &Path,
+    node_id: &str,
+    opts: PlanRequestOptions,
+    impl_digest: &str,
+) -> Result<Value, String> {
+    let action = opts.action.trim();
+    if !matches!(action, "install" | "uninstall" | "rotate-server-key" | "revoke-remote") {
         return Err("不支持的计划操作类型。".to_string());
+    }
+    if action == "revoke-remote" && opts.revoke_controllers.is_empty() && opts.revoke_credential_ids.is_empty() {
+        return Err("请指定要从远端吊销的控制端或设备凭据。".to_string());
     }
     let journal_path = ws.join("nodes-attempts.sqlite3");
     if journal_path.exists() {
@@ -1220,6 +1839,80 @@ pub fn build_immutable_plan(
         return Err("观测基线已过期（超过 15 分钟），请先执行只读观测。".to_string());
     }
 
+    let local_cid = crate::backup::load_authority(ws).map(|a| a.device_id);
+    let remote_state = compute_remote_state(&spec, Some(&obs), local_cid.as_deref());
+    let other_controller_count = remote_state["otherControllerCount"].as_u64().unwrap_or(0);
+    let mut affected_controllers: Vec<String> = Vec::new();
+    let mut affected_credential_count: u64 = 0;
+    if let Some(arr) = remote_state["remoteControllers"].as_array() {
+        for c in arr {
+            if !c["isSelf"].as_bool().unwrap_or(false) {
+                let lbl = c["label"].as_str().unwrap_or("其他控制端").to_string();
+                let cnt = c["credentialCount"].as_u64().unwrap_or(0);
+                affected_controllers.push(lbl);
+                affected_credential_count += cnt;
+            }
+        }
+    }
+
+    let remote_proto = obs
+        .get("guest")
+        .and_then(|g| g.get("owner"))
+        .and_then(|ow| ow.get("config"))
+        .and_then(|c| c.get("protocol"))
+        .and_then(|v| v.as_str());
+    let desired_proto = spec.get("protocol").and_then(|v| v.as_str()).unwrap_or("wireguard");
+    let is_protocol_switch = remote_proto.is_some_and(|rp| rp != desired_proto);
+    let effective_force_replace =
+        opts.force_replace || spec.get("force_replace_pending").and_then(|v| v.as_bool()).unwrap_or(false);
+    let rotate_server_key = action == "rotate-server-key";
+    let is_destructive = action == "uninstall"
+        || rotate_server_key
+        || action == "revoke-remote"
+        || effective_force_replace
+        || is_protocol_switch;
+
+    let risk = if is_destructive { "R3" } else { "R2" };
+    let requires_r3_confirm = is_destructive
+        && (other_controller_count > 0 || rotate_server_key || action == "revoke-remote" || effective_force_replace);
+
+    let r3_warning = if !requires_r3_confirm {
+        String::new()
+    } else if action == "uninstall" {
+        format!(
+            "远端 VPS 仍有其他 {other_controller_count} 台控制端（{}，共 {affected_credential_count} 个凭据）在使用此服务，卸载将导致全部设备立即断连。",
+            affected_controllers.join("、")
+        )
+    } else if rotate_server_key {
+        if other_controller_count > 0 {
+            format!(
+                "轮换服务端身份密钥后，除本机外其余 {other_controller_count} 台控制端（{}）及旧手机配置将需要重新同步或重导配置。",
+                affected_controllers.join("、")
+            )
+        } else {
+            "轮换服务端身份密钥后，已签发的手机/第三方客户端配置需要重新导出或扫码导入。".to_string()
+        }
+    } else if action == "revoke-remote" {
+        format!(
+            "将从远端 VPS 永久吊销指定的外部控制端/设备凭据（涉及：{}），被吊销端将立即无法连通。",
+            if opts.revoke_controllers.is_empty() {
+                opts.revoke_credential_ids.join(", ")
+            } else {
+                opts.revoke_controllers.join(", ")
+            }
+        )
+    } else if effective_force_replace {
+        format!(
+            "强制覆盖重部署将清空远端现有配置与密钥（当前存在 {other_controller_count} 台其他控制端：{}），对方将全部断连。",
+            if affected_controllers.is_empty() { "存量部署".to_string() } else { affected_controllers.join("、") }
+        )
+    } else {
+        format!(
+            "切换协议将重建远端服务并中断其他 {other_controller_count} 台控制端（{}）及 {affected_credential_count} 个凭据的连接。",
+            affected_controllers.join("、")
+        )
+    };
+
     let payload = json!({
         "schema": 1,
         "action": action,
@@ -1227,9 +1920,44 @@ pub fn build_immutable_plan(
         "observation": obs,
         "expires_at": observed_at + OBSERVATION_TTL,
         "implementation_digest": impl_digest,
+        "risk": risk,
+        "requires_r3_confirm": requires_r3_confirm,
+        "r3_warning": r3_warning,
+        "affected_controllers": affected_controllers,
+        "affected_credential_count": affected_credential_count,
+        "force_replace": effective_force_replace,
+        "rotate_server_key": rotate_server_key,
+        "revoke_controllers": opts.revoke_controllers,
+        "revoke_credential_ids": opts.revoke_credential_ids,
     });
     let digest = sha256_hex(canonical_json(&payload).as_bytes());
-    let diffs = compute_plan_diffs(&payload["spec"], &payload["observation"], action);
+    let mut diffs = compute_plan_diffs(&payload["spec"], &payload["observation"], action);
+    if effective_force_replace {
+        diffs.push(json!({
+            "field": "remote.mode",
+            "before": "preserve existing partitions",
+            "after": "force replace (R3 purge & redeploy)",
+        }));
+    }
+    if other_controller_count > 0 && action == "install" && !effective_force_replace && !is_protocol_switch {
+        diffs.push(json!({
+            "field": "remote.partitions",
+            "before": format!("{other_controller_count} other controller(s) active"),
+            "after": "preserved (controller-partitioned merge)",
+        }));
+    }
+    if !opts.revoke_controllers.is_empty() || !opts.revoke_credential_ids.is_empty() {
+        diffs.push(json!({
+            "field": "remote.revoke",
+            "before": "active",
+            "after": format!(
+                "controllers=[{}], creds=[{}]",
+                opts.revoke_controllers.join(","),
+                opts.revoke_credential_ids.join(",")
+            ),
+        }));
+    }
+
     let mut plan = payload;
     let obj = plan.as_object_mut().expect("object");
     obj.insert("digest".to_string(), json!(digest));

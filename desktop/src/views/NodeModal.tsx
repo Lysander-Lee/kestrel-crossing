@@ -5,7 +5,7 @@ import { FlagIcon } from "../components/RegionBadge";
 import { Locale, translate } from "../i18n";
 import { apiJson } from "../lib/api";
 import { formatGroupLabel, getNodeGroups, PRESET_GROUPS, resolveRegionMeta } from "../lib/region";
-import { IpLookupResult, NodeItem, NodeProtocol, SshAuthMode, ToastTone } from "../types/api";
+import { IpLookupResult, DiscoveredDeployment, NodeItem, NodeProtocol, SshAuthMode, ToastTone } from "../types/api";
 
 export interface NodeFormSubmit {
   editingNodeId: string | null;
@@ -26,6 +26,15 @@ export interface NodeFormSubmit {
   hostKey: string;
   hostFp: string;
   snat: boolean;
+  joinExisting?: boolean;
+  forceReplace?: boolean;
+  realityPublicKey?: string;
+  realityShortId?: string;
+  flow?: string;
+  serverPublicKey?: string;
+  serverAddress?: string;
+  usedWgIps?: string[];
+  initialObservation?: Record<string, unknown>;
 }
 
 interface NodeModalProps {
@@ -88,6 +97,9 @@ export function NodeModal({
   const [sshProbing, setSshProbing] = useState(false);
   const [scanningHostKey, setScanningHostKey] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [discovered, setDiscovered] = useState<DiscoveredDeployment | null>(null);
+  const [joinExisting, setJoinExisting] = useState(false);
+  const [forceReplace, setForceReplace] = useState(false);
 
   const lastLookedUpIpRef = useRef("");
   const groupDropdownRef = useRef<HTMLDivElement>(null);
@@ -117,6 +129,9 @@ export function NodeModal({
     setNewGroupOpen(false);
     setNewGroupName("");
     setSshPassword("");
+    setDiscovered(null);
+    setJoinExisting(false);
+    setForceReplace(false);
     if (editingNode) {
       const proto = (editingNode.protocol as NodeProtocol) || "wireguard";
       const inferredMode: SshAuthMode =
@@ -332,6 +347,7 @@ export function NodeModal({
           has_sudo?: boolean;
           host_key?: string;
           fingerprint?: string;
+          discovered?: DiscoveredDeployment | null;
         }>("/api/v1/nodes/probe-ssh", {
           method: "POST",
           body: {
@@ -352,7 +368,23 @@ export function NodeModal({
           setHostKey(res.host_key);
           setHostFp(res.fingerprint || "");
         }
-        if (res.has_sudo) {
+        if (!editingNode && res.discovered) {
+          const dep = res.discovered;
+          setDiscovered(dep);
+          setJoinExisting(true);
+          setForceReplace(false);
+          if (dep.protocol === "vless-reality" || dep.protocol === "hysteria2" || dep.protocol === "wireguard") {
+            setProtocol(dep.protocol);
+          }
+          if (dep.listen_port) setPort(dep.listen_port);
+          if (dep.sni !== undefined) setSni(dep.sni || "");
+          if (dep.source_cidr) setSourceCidr(dep.source_cidr);
+          if (typeof dep.ipv4_egress === "boolean") setSnat(dep.ipv4_egress);
+          onToast(
+            `SSH 探测成功：发现现网 ${dep.protocol} 部署（已自动回填配置，将以增量加入模式接入）`,
+            "accent"
+          );
+        } else if (res.has_sudo) {
           onToast(`SSH 探测成功：${res.ssh_user}（具备免密 sudo）`, "ok");
         } else {
           onToast(`已匹配用户 ${res.ssh_user}，但该用户尚无免密 sudo 权限`, "warn");
@@ -360,7 +392,37 @@ export function NodeModal({
       } else {
         const chosen = (sshAuthMode === "managed-key" ? "pvm" : sshUser.trim()) || "root";
         setSshUser(chosen);
-        onToast(`演示探测成功：${chosen}（具备免密 sudo）`, "ok");
+        const demoDisc: DiscoveredDeployment = {
+          protocol: "vless-reality",
+          listen_port: 443,
+          sni: "www.apple.com",
+          source_cidr: "0.0.0.0/0",
+          reality_public_key: "9vK3mP2vR8nQ4wT7yL1cB6zJ5hF0dG3sA",
+          reality_short_id: "a1b2c3d4",
+          flow: "xtls-rprx-vision",
+          schema: 2,
+          remote_node_id: "sg-office-02",
+          controller_count: 1,
+          controllers: [
+            {
+              id: "ctrl-office-demo",
+              label: "MacBook-Pro-Office",
+              nodeId: "sg-office-02",
+              updatedAt: 1796316800,
+              isSelf: false,
+              credentialCount: 1,
+              credentials: [
+                { id: "ctrl-office-demo", name: "MacBook-Pro-Office (本机)", kind: "controller" },
+              ],
+            },
+          ],
+        };
+        setDiscovered(demoDisc);
+        setJoinExisting(true);
+        setProtocol("vless-reality");
+        setPort(443);
+        setSni("www.apple.com");
+        onToast(`演示探测成功：${chosen}（发现现网 vless-reality 部署，已自动回填）`, "accent");
       }
     } catch (err) {
       onToast((err as Error)?.message || "SSH 用户名探测失败", "danger");
@@ -472,6 +534,15 @@ export function NodeModal({
         hostKey: hostKey.trim(),
         hostFp: hostFp.trim() || "SHA256:SynthDefaultHostFingerprintDemo001",
         snat,
+        joinExisting: !editingNode && joinExisting && !forceReplace,
+        forceReplace: !editingNode && forceReplace,
+        realityPublicKey: discovered?.reality_public_key,
+        realityShortId: discovered?.reality_short_id,
+        flow: discovered?.flow,
+        serverPublicKey: discovered?.server_public_key,
+        serverAddress: discovered?.server_address,
+        usedWgIps: discovered?.used_wg_ips,
+        initialObservation: discovered?.baseline,
       });
     } finally {
       setSaving(false);
@@ -523,6 +594,56 @@ export function NodeModal({
         </div>
 
         <div className="px-6 py-3.5 space-y-2.5 text-[12px] overflow-y-auto flex-1 min-h-0">
+          {!editingNode && discovered ? (
+            <div
+              className="rounded-xl border px-3.5 py-2.5 space-y-2"
+              style={{
+                background: forceReplace ? "var(--warn-bg)" : "var(--accent-soft)",
+                borderColor: forceReplace
+                  ? "color-mix(in srgb, var(--warn) 32%, transparent)"
+                  : "color-mix(in srgb, var(--accent) 28%, transparent)",
+              }}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div
+                    className="text-[12px] font-semibold"
+                    style={{ color: forceReplace ? "var(--warn)" : "var(--accent)" }}
+                  >
+                    {forceReplace
+                      ? "覆盖重部署模式（R3 高危 · 将清空远端现有配置）"
+                      : "检测到现网部署 · 已切换为「增量加入模式」"}
+                  </div>
+                  <div className="text-[11px] mt-0.5 leading-snug" style={{ color: "var(--body-foreground)" }}>
+                    远端正在运行 <span className="mono font-medium">{discovered.protocol}</span> · 端口{" "}
+                    <span className="mono font-medium">{discovered.listen_port}</span>
+                    {discovered.sni ? ` · SNI ${discovered.sni}` : ""} · 已有{" "}
+                    <span className="font-semibold">{discovered.controller_count ?? 1}</span> 台控制端接入。
+                    {forceReplace
+                      ? " 执行后将重置服务端密钥并踢掉原有控制端与设备。"
+                      : " 将保留现有服务端密钥与其他电脑/手机凭据不断连，仅为本机追加独立接入凭据。"}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextForce = !forceReplace;
+                    setForceReplace(nextForce);
+                    setJoinExisting(!nextForce);
+                  }}
+                  className="btn-spring shrink-0 px-2.5 py-1 rounded-lg border text-[11px] font-medium"
+                  style={{
+                    background: "var(--card)",
+                    borderColor: "var(--border)",
+                    color: forceReplace ? "var(--accent)" : "var(--warn)",
+                  }}
+                >
+                  {forceReplace ? "切回增量加入" : "改用覆盖重部署 (R3)"}
+                </button>
+              </div>
+            </div>
+          ) : null}
+
           <div>
             <div className="flex items-center justify-between mb-1">
               <label className="font-medium" style={{ color: "var(--muted-foreground)" }}>

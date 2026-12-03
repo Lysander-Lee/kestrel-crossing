@@ -5,9 +5,12 @@ import {
   Copy,
   Edit3,
   Eye,
+  KeyRound,
   Loader2,
   MoreHorizontal,
   PowerOff,
+  RefreshCw,
+  ShieldAlert,
   Terminal,
   Trash2,
   X,
@@ -39,6 +42,12 @@ interface NodeDrawerProps {
   onDelete: (id: string) => void;
   onCreatePlan: (id: string) => void;
   onUninstallPlan: (id: string) => void;
+  onRotateServerKey?: (id: string) => void;
+  onSyncRemote?: (id: string, acceptServerKeyChange: boolean) => Promise<void> | void;
+  onRevokeRemote?: (
+    id: string,
+    target: { controllerId?: string; credentialId?: string; label: string }
+  ) => void;
   onToast?: (msg: string, tone?: ToastTone) => void;
 }
 
@@ -70,11 +79,16 @@ export function NodeDrawer({
   onDelete,
   onCreatePlan,
   onUninstallPlan,
+  onRotateServerKey,
+  onSyncRemote,
+  onRevokeRemote,
   onToast,
 }: NodeDrawerProps) {
   const [moreOpen, setMoreOpen] = useState(false);
   const [errorExpanded, setErrorExpanded] = useState(false);
   const [copiedField, setCopiedField] = useState<"ssh" | "fp" | null>(null);
+  const [acceptKeyChange, setAcceptKeyChange] = useState(false);
+  const [syncing, setSyncing] = useState(false);
   const moreWrapRef = useRef<HTMLDivElement>(null);
   const copyTimerRef = useRef<number | undefined>(undefined);
 
@@ -82,6 +96,8 @@ export function NodeDrawer({
     setMoreOpen(false);
     setErrorExpanded(false);
     setCopiedField(null);
+    setAcceptKeyChange(false);
+    setSyncing(false);
   }, [node?.id]);
 
   useEffect(() => {
@@ -248,6 +264,79 @@ export function NodeDrawer({
         </div>
 
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
+          {node.remoteDrift?.hasDrift ? (
+            <div
+              className="rounded-xl border px-3.5 py-3 space-y-2 text-[11.5px]"
+              style={{
+                background: node.remoteDrift.serverKeyChanged
+                  ? "color-mix(in srgb, var(--danger) 10%, var(--card))"
+                  : "var(--warn-bg)",
+                borderColor: node.remoteDrift.serverKeyChanged
+                  ? "color-mix(in srgb, var(--danger) 32%, transparent)"
+                  : "color-mix(in srgb, var(--warn) 28%, transparent)",
+              }}
+            >
+              <div
+                className="flex items-start gap-2 font-semibold leading-snug"
+                style={{ color: node.remoteDrift.serverKeyChanged ? "var(--danger)" : "var(--warn)" }}
+              >
+                <ShieldAlert className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>
+                  {translate(
+                    lang,
+                    node.remoteDrift.serverKeyChanged ? "drawer.driftKeyTitle" : "drawer.driftTitle"
+                  )}
+                </span>
+              </div>
+              <div className="space-y-1 pl-5 text-[11px] leading-relaxed" style={{ color: "var(--body-foreground)" }}>
+                {node.remoteDrift.changes.map((c) => (
+                  <div key={c.field} className="flex flex-wrap items-baseline gap-x-1.5 min-w-0">
+                    <span className="mono text-[10.5px] font-medium shrink-0">{c.field}:</span>
+                    <span className="mono text-[10.5px] break-all" style={{ color: "var(--muted-foreground)" }}>{c.local}</span>
+                    <span style={{ color: "var(--tertiary-foreground)" }}>→</span>
+                    <span className="mono text-[10.5px] font-semibold break-all">{c.remote}</span>
+                  </div>
+                ))}
+              </div>
+              {node.remoteDrift.serverKeyChanged ? (
+                <label className="flex items-start gap-2 pl-5 pt-0.5 cursor-pointer select-none text-[11px]">
+                  <input
+                    type="checkbox"
+                    checked={acceptKeyChange}
+                    onChange={(e) => setAcceptKeyChange(e.target.checked)}
+                    className="mt-0.5 accent-[#e5484d]"
+                  />
+                  <span style={{ color: "var(--body-foreground)" }}>
+                    {translate(lang, "drawer.driftAcceptKey")}
+                  </span>
+                </label>
+              ) : null}
+              {onSyncRemote ? (
+                <div className="pl-5 pt-0.5">
+                  <button
+                    type="button"
+                    disabled={syncing || (node.remoteDrift.serverKeyChanged && !acceptKeyChange)}
+                    onClick={async () => {
+                      setSyncing(true);
+                      try {
+                        await onSyncRemote(node.id, acceptKeyChange);
+                      } finally {
+                        setSyncing(false);
+                      }
+                    }}
+                    className="btn-spring px-3 py-1 rounded-full text-[11px] font-semibold text-white inline-flex items-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed"
+                    style={{
+                      background: node.remoteDrift.serverKeyChanged ? "var(--danger)" : "var(--accent)",
+                    }}
+                  >
+                    <RefreshCw className={`w-3 h-3 ${syncing ? "spin-slow" : ""}`} />
+                    <span>{translate(lang, syncing ? "drawer.syncing" : "drawer.syncRemoteBtn")}</span>
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
           {probeErr ? (
             <div
               className="rounded-xl border px-3 py-2.5 text-[11.5px]"
@@ -274,6 +363,20 @@ export function NodeDrawer({
                     {translate(lang, errorExpanded ? "drawer.hideDetail" : "drawer.showDetail")}
                   </button>
                 ) : null}
+              </div>
+              <div className="mt-2 pl-5 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => onObserve(node.id)}
+                  className="btn-spring px-2.5 py-0.5 rounded-md border text-[10.5px] font-medium"
+                  style={{
+                    background: "var(--card)",
+                    borderColor: "color-mix(in srgb, var(--warn) 28%, transparent)",
+                    color: "var(--warn)",
+                  }}
+                >
+                  {translate(lang, "drawer.probeObserveHint")}
+                </button>
               </div>
               {errorExpanded && node.probeError ? (
                 <div
@@ -472,6 +575,92 @@ export function NodeDrawer({
               </div>
             </div>
           </section>
+
+          {node.remoteControllers && node.remoteControllers.length > 0 ? (
+            <section>
+              <div
+                className="text-[11px] font-medium mb-1.5"
+                style={{ color: "var(--tertiary-foreground)" }}
+              >
+                {translate(lang, "drawer.sectionControllers")} ({node.remoteControllers.length})
+              </div>
+              <div className="space-y-2">
+                {node.remoteControllers.map((ctrl) => (
+                  <div
+                    key={ctrl.id}
+                    className="rounded-xl border px-3 py-2 text-[11.5px] space-y-1.5"
+                    style={{ background: "var(--hover)", borderColor: "var(--border)" }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="font-semibold truncate">{ctrl.label}</span>
+                        {ctrl.isSelf ? (
+                          <span
+                            className="px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0"
+                            style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                          >
+                            {translate(lang, "drawer.selfBadge")}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {(ctrl.credentialCount ?? ctrl.credentials.length) > 0 ? (
+                          <span
+                            className="text-[10.5px] tabular-nums px-1.5 py-0.5 rounded"
+                            style={{ background: "var(--badge-bg)", color: "var(--muted-foreground)" }}
+                          >
+                            {ctrl.credentialCount ?? ctrl.credentials.length}
+                          </span>
+                        ) : null}
+                        {!ctrl.isSelf && onRevokeRemote ? (
+                          <button
+                            type="button"
+                            disabled={gateBlocked}
+                            onClick={() =>
+                              onRevokeRemote(node.id, { controllerId: ctrl.id, label: ctrl.label })
+                            }
+                            className="btn-spring text-[10.5px] font-medium px-1.5 py-0.5 rounded hover:underline disabled:opacity-40"
+                            style={{ color: "var(--danger)" }}
+                          >
+                            {translate(lang, "drawer.revokeControllerBtn")}
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                    {ctrl.credentials.length > 0 ? (
+                      <div className="space-y-1 pt-1 border-t" style={{ borderColor: "var(--divider)" }}>
+                        {ctrl.credentials.map((cred) => (
+                          <div key={cred.id} className="flex items-center justify-between gap-2 text-[11px]">
+                            <div className="min-w-0 truncate" style={{ color: "var(--body-foreground)" }}>
+                              <span>{cred.name}</span>
+                              {cred.allowedIps ? (
+                                <span className="ml-1.5 mono text-[10px]" style={{ color: "var(--tertiary-foreground)" }}>
+                                  {cred.allowedIps}
+                                </span>
+                              ) : null}
+                            </div>
+                            {!ctrl.isSelf && onRevokeRemote ? (
+                              <button
+                                type="button"
+                                disabled={gateBlocked}
+                                onClick={() =>
+                                  onRevokeRemote(node.id, { credentialId: cred.id, label: cred.name })
+                                }
+                                className="btn-spring shrink-0 text-[10px] hover:underline disabled:opacity-40"
+                                style={{ color: "var(--warn)" }}
+                              >
+                                {translate(lang, "drawer.revokeCredBtn")}
+                              </button>
+                            ) : null}
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            </section>
+          ) : null}
         </div>
 
         <div
@@ -518,7 +707,7 @@ export function NodeDrawer({
               aria-hidden="true"
             />
 
-            <div ref={moreWrapRef} className="inline-flex">
+            <div ref={moreWrapRef} className="relative inline-flex">
               <button
                 type="button"
                 onClick={() => setMoreOpen((v) => !v)}
@@ -534,8 +723,24 @@ export function NodeDrawer({
               {moreOpen ? (
                 <div
                   role="menu"
-                  className="absolute left-4 bottom-[calc(100%+8px)] w-[212px] rounded-xl sheet-glass p-1.5 z-30 sheet-enter space-y-0.5"
+                  className="absolute left-0 bottom-[calc(100%+8px)] w-[212px] rounded-xl sheet-glass p-1.5 z-30 sheet-enter space-y-0.5"
                 >
+                  {onRotateServerKey ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={gateBlocked}
+                      onClick={() => {
+                        setMoreOpen(false);
+                        onRotateServerKey(node.id);
+                      }}
+                      className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-[12px] font-medium text-left btn-spring hover:bg-[var(--surface-subtle)] disabled:opacity-40 disabled:cursor-not-allowed"
+                      style={{ color: "var(--body-foreground)" }}
+                    >
+                      <KeyRound className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">{translate(lang, "drawer.rotateServerKeyBtn")}</span>
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     role="menuitem"

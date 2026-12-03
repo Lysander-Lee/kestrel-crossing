@@ -179,6 +179,28 @@ pub fn ensure_authority(ws: &Path, store: &LocalSecretStore) -> Result<Authority
     Ok(state)
 }
 
+pub fn controller_label() -> String {
+    let raw = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_default();
+    let trimmed: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(48)
+        .collect();
+    if trimmed.is_empty() {
+        "Desktop".to_string()
+    } else {
+        trimmed
+    }
+}
+
+pub fn get_controller_identity(ws: &Path, store: &LocalSecretStore) -> Result<(String, String), String> {
+    let auth = ensure_authority(ws, store)?;
+    Ok((auth.device_id, controller_label()))
+}
+
 fn save_authority(ws: &Path, auth: &AuthorityState) -> Result<(), String> {
     let val = serde_json::to_value(auth).map_err(|e| format!("serialize authority failed: {e}"))?;
     atomic_write_json(&ws.join(AUTHORITY_FILE), &val)
@@ -200,17 +222,20 @@ fn save_index(ws: &Path, entries: &[BackupIndexEntry]) -> Result<(), String> {
 pub fn load_backups_view(ws: &Path) -> (u64, Vec<Value>, Value) {
     let auth = load_authority(ws);
     let generation = auth.as_ref().map(|a| a.generation).unwrap_or(1);
+    let label = controller_label();
     let authority_public = match auth {
         Some(a) => json!({
             "initialized": true,
             "workspace_id": a.workspace_id,
             "device_id": a.device_id,
+            "controller_label": label,
             "generation": a.generation,
             "age_recipient": a.age_recipient,
             "signing_public_key_hex": a.signing_public_key_hex,
         }),
         None => json!({
             "initialized": false,
+            "controller_label": label,
             "generation": 1,
         }),
     };
@@ -1109,12 +1134,7 @@ mod tests {
             provider: Some("vultr".to_string()),
             region: Some("日本".to_string()),
             group: Some("日常".to_string()),
-            ssh_user: None,
-            ssh_port: None,
-            ssh_auth_mode: None,
-            ssh_key_path: None,
-            ssh_password: None,
-            host_key: None,
+            ..Default::default()
         };
         let spec = create_node_in_workspace(&ws_src, &store_src, &payload).expect("create node");
         let orig_ref: SecretRef = serde_json::from_value(spec["client_key_ref"].clone()).unwrap();
@@ -1143,7 +1163,7 @@ mod tests {
         // 4. Dry-run restore succeeds without touching workspace
         let dry = dry_run_restore(&ws_src, &store_src, &entry.id, None, None).expect("dry run restore");
         assert_eq!(dry["nodes_count"].as_u64(), Some(1));
-        assert_eq!(dry["secrets_count"].as_u64(), Some(2));
+        assert_eq!(dry["secrets_count"].as_u64(), Some(1));
 
         // 5. Cross-device restore into brand-new target workspace & secret store using exported recovery kit
         let kit = export_recovery_kit(&ws_src, &store_src).expect("export recovery kit");
