@@ -585,12 +585,21 @@ export function ProxyView({
                     <span>{activeNodeRecord.bandwidthMbps.toFixed(1)} Mbps</span>
                   </>
                 ) : null}
-                {activeNodeRecord?.exitIp ? (
-                  <>
-                    <span>·</span>
-                    <span>{activeNodeRecord.exitIp}</span>
-                  </>
-                ) : null}
+                {(() => {
+                  const rawExit = (activeNodeRecord?.exitIp || "").trim();
+                  const isRealExitIp = Boolean(
+                    rawExit &&
+                      rawExit !== "未测速" &&
+                      rawExit !== "Not probed" &&
+                      /^[0-9a-fA-F.:-]+$/.test(rawExit)
+                  );
+                  return isRealExitIp ? (
+                    <>
+                      <span>·</span>
+                      <span>{rawExit}</span>
+                    </>
+                  ) : null;
+                })()}
               </div>
             </div>
           </div>
